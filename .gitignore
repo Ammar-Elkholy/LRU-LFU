@@ -1,0 +1,11 @@
+bin/
+**/bin/
+lru_lfu
+*.o
+*.dSYM
+target/
+.DS_Store
+*.sock
+*.log
+# Rust sources live in src/bin (they are not build output)
+!rust/main/src/bin/

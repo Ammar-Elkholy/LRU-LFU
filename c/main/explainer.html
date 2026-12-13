@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LRU vs LFU Explained</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one calm reading column; the simulator is the wide centrepiece with two policy panels side by side. */
+:root {
+  --bg: #f6f5f1;
+  --panel: #ffffff;
+  --ink: #1d2328;
+  --muted: #5d6870;
+  --line: #d9d6cc;
+  --lru: #1f6f8b;
+  --lfu: #b4570d;
+  --hit: #1c7a3e;
+  --evict: #b3261e;
+  --lru-tint: #e3f0f5;
+  --lfu-tint: #fbeadb;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14191d; --panel: #1c2328; --ink: #e6eaec; --muted: #9aa6ae; --line: #323d44;
+    --lru: #5ec0de; --lfu: #f0a05a; --hit: #5fd08a; --evict: #ff8a80;
+    --lru-tint: #17303a; --lfu-tint: #3a2616;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #14191d; --panel: #1c2328; --ink: #e6eaec; --muted: #9aa6ae; --line: #323d44;
+  --lru: #5ec0de; --lfu: #f0a05a; --hit: #5fd08a; --evict: #ff8a80;
+  --lru-tint: #17303a; --lfu-tint: #3a2616;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 16px/1.55 var(--font-body); }
+.wrap { max-width: 1040px; margin: 0 auto; padding: 32px 16px 64px; display: flex; flex-direction: column; gap: 48px; }
+h1, h2, h3 { text-wrap: balance; line-height: 1.2; margin: 0; }
+h1 { font-size: 2rem; font-weight: 600; }
+h2 { font-size: 1.4rem; font-weight: 600; }
+h3 { font-size: 1.05rem; font-weight: 600; }
+p { margin: 0; }
+.lede { color: var(--muted); max-width: 65ch; margin-top: 12px; }
+.prose { max-width: 65ch; display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+code, .mono { font-family: var(--font-mono); font-size: .92em; }
+code { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+section { display: flex; flex-direction: column; }
+.tag-lru { color: var(--lru); font-weight: 600; }
+.tag-lfu { color: var(--lfu); font-weight: 600; }
+button { font: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px; padding: 6px 12px; }
+button:hover { border-color: var(--muted); }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--lru); outline-offset: 2px; }
+button.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+button:disabled { opacity: .4; cursor: default; }
+
+/* bucket illustration */
+.buckets { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
+.bk { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 150px; }
+.bk b { display: block; font-size: .8rem; color: var(--muted); font-weight: 500; margin-bottom: 6px; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { font-family: var(--font-mono); border: 1px solid var(--line); border-radius: 5px; padding: 2px 8px; background: var(--bg); }
+.chip.victim { border-color: var(--evict); color: var(--evict); }
+
+/* simulator */
+.sim { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
+.controls { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: end; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: .8rem; color: var(--muted); }
+.field input, .field select { font: inherit; font-family: var(--font-mono); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+.field input.seq { width: 260px; max-width: 100%; }
+.field input.cap { width: 64px; }
+.btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.strip { display: flex; gap: 6px; flex-wrap: wrap; min-height: 34px; align-items: center; }
+.rq { font-family: var(--font-mono); border: 1px solid var(--line); border-radius: 5px; padding: 3px 9px; color: var(--muted); }
+.rq.done { color: var(--ink); background: var(--bg); }
+.rq.now { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.addrow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: .85rem; color: var(--muted); }
+.addrow button { font-family: var(--font-mono); padding: 3px 10px; }
+.panels { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.panel { border: 1px solid var(--line); border-top-width: 4px; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.panel.lru { border-top-color: var(--lru); }
+.panel.lfu { border-top-color: var(--lfu); }
+.ptitle { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.ptitle span { font-size: .8rem; color: var(--muted); }
+.slots { display: flex; gap: 8px; }
+.slot { flex: 1 1 0; min-width: 0; height: 74px; border: 1px dashed var(--line); border-radius: 8px; display: flex; flex-direction: column; align-items: center; justify-content: center; font-family: var(--font-mono); position: relative; }
+.slot.full { border-style: solid; background: var(--bg); }
+.slot .k { font-size: 1.35rem; font-weight: 600; }
+.slot .f { font-size: .75rem; color: var(--muted); }
+.lru .slot.full { background: var(--lru-tint); }
+.lfu .slot.full { background: var(--lfu-tint); }
+.slot.victim { border-color: var(--evict); border-width: 2px; }
+.slot.fresh { animation: pop .35s ease-out; }
+@keyframes pop { from { transform: scale(.85); } to { transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .slot.fresh { animation: none; } }
+.vlabel { position: absolute; top: -9px; left: 6px; font-size: .62rem; background: var(--panel); color: var(--evict); padding: 0 4px; font-family: var(--font-body); font-weight: 600; letter-spacing: .02em; }
+.axis { display: flex; justify-content: space-between; font-size: .72rem; color: var(--muted); margin-top: -6px; }
+.story { min-height: 4.6em; border-left: 3px solid var(--line); padding-left: 10px; font-size: .92rem; }
+.story.hit { border-left-color: var(--hit); }
+.story.miss { border-left-color: var(--evict); }
+.badge { font-family: var(--font-mono); font-weight: 600; font-size: .78rem; padding: 1px 7px; border-radius: 4px; color: #fff; margin-right: 6px; }
+.badge.hit { background: var(--hit); }
+.badge.miss { background: var(--evict); }
+.stats { display: flex; gap: 16px; flex-wrap: wrap; font-family: var(--font-mono); font-size: .85rem; }
+.bar { height: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--hit); width: 0; transition: width .25s; }
+.banner { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--bg); font-size: .92rem; min-height: 3em; }
+.banner.diff { border-color: var(--evict); }
+
+/* flow */
+.flowtabs { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+.flowtabs button[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.flow { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; margin-top: 16px; }
+.node { flex: 1 1 130px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 2px; opacity: .45; position: relative; }
+.node.on { opacity: 1; border-color: var(--ink); }
+.node .n { font-family: var(--font-mono); font-size: .72rem; color: var(--muted); }
+.node b { font-size: .95rem; }
+.node small { color: var(--muted); font-size: .78rem; line-height: 1.35; }
+.steps { margin: 16px 0 0; padding-left: 22px; display: flex; flex-direction: column; gap: 8px; max-width: 75ch; }
+.steps li::marker { font-family: var(--font-mono); color: var(--muted); }
+
+/* examples */
+.examples { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; margin-top: 16px; }
+.ex { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.ex .meta { font-family: var(--font-mono); font-size: .85rem; color: var(--muted); }
+.ex .win { font-size: .9rem; }
+.ex button { align-self: flex-start; margin-top: auto; }
+
+pre { margin: 16px 0 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; overflow-x: auto; font-family: var(--font-mono); font-size: .85rem; line-height: 1.5; }
+.tbl { overflow-x: auto; margin-top: 16px; }
+table { border-collapse: collapse; width: 100%; font-size: .92rem; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-size: .8rem; }
+@media (max-width: 720px) { .panels { grid-template-columns: 1fr; } h1 { font-size: 1.6rem; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>LRU vs LFU, step by step</h1>
+  <p class="lede">A cache keeps a few items close so you skip the slow source. When it is full and something new arrives, one old item must go. LRU and LFU pick that item in different ways. Run the same requests through both and watch where they split.</p>
+</header>
+
+<section id="idea">
+  <h2>The one idea behind both</h2>
+  <div class="prose">
+    <p>Keep every item in a <b>bucket</b> named by how many times it was used. Inside a bucket, items are ordered from oldest to newest. The item that gets thrown out is always the <b>oldest item in the lowest bucket</b>.</p>
+    <p><span class="tag-lru">LRU</span> uses a single bucket, so "lowest" means "least recently used". <span class="tag-lfu">LFU</span> keeps one bucket per use count, so "lowest" means "least often used", and age only breaks ties. When an item is used, the only difference is where it goes next: LRU puts it at the newest end of the same bucket, LFU moves it up to the bucket for one more use.</p>
+  </div>
+  <div class="buckets" aria-label="Example buckets">
+    <div class="bk"><b>used 1 time</b><div class="chips"><span class="chip victim">D</span><span class="chip">C</span></div></div>
+    <div class="bk"><b>used 2 times</b><div class="chips"><span class="chip">A</span></div></div>
+    <div class="bk"><b>used 5 times</b><div class="chips"><span class="chip">B</span></div></div>
+  </div>
+  <p class="lede">Red marks the next victim: the oldest item (left) of the lowest bucket. Every step only moves a few pointers, so each operation takes constant time.</p>
+</section>
+
+<section id="sim">
+  <h2>Simulator</h2>
+  <p class="lede">Both caches get the same requests. A request is a <code>GET</code>. On a miss the cache fetches from the slow source and stores the value, evicting the next victim if it is full.</p>
+  <div class="sim">
+    <div class="controls">
+      <div class="field"><label for="seq">Requests (keys separated by spaces)</label><input id="seq" class="seq" type="text" value="A A B C D A" spellcheck="false" autocomplete="off"></div>
+      <div class="field"><label for="cap">Capacity</label><input id="cap" class="cap" type="number" min="1" max="6" value="3"></div>
+      <div class="btns"><button id="load" type="button">Load</button></div>
+      <div class="btns">
+        <button id="back" type="button">Back</button>
+        <button id="step" type="button" class="primary">Step</button>
+        <button id="play" type="button">Play</button>
+        <button id="reset" type="button">Restart</button>
+      </div>
+    </div>
+    <div class="strip" id="strip" aria-label="Requests"></div>
+    <div class="addrow">Send a request now:
+      <button type="button" data-add="A">A</button><button type="button" data-add="B">B</button><button type="button" data-add="C">C</button><button type="button" data-add="D">D</button><button type="button" data-add="E">E</button><button type="button" data-add="F">F</button>
+    </div>
+    <div class="panels">
+      <div class="panel lru" id="p-lru">
+        <div class="ptitle"><h3 class="tag-lru">LRU</h3><span>evicts the least recently used</span></div>
+        <div class="slots" id="s-lru"></div>
+        <div class="axis"><span>next victim</span><span>newest</span></div>
+        <div class="story" id="t-lru"></div>
+        <div class="bar"><i id="b-lru"></i></div>
+        <div class="stats" id="c-lru"></div>
+      </div>
+      <div class="panel lfu" id="p-lfu">
+        <div class="ptitle"><h3 class="tag-lfu">LFU</h3><span>evicts the least frequently used</span></div>
+        <div class="slots" id="s-lfu"></div>
+        <div class="axis"><span>next victim</span><span>most used</span></div>
+        <div class="story" id="t-lfu"></div>
+        <div class="bar"><i id="b-lfu"></i></div>
+        <div class="stats" id="c-lfu"></div>
+      </div>
+    </div>
+    <div class="banner" id="banner"></div>
+  </div>
+</section>
+
+<section id="flow">
+  <h2>What happens to one request in the daemon</h2>
+  <p class="lede">The daemon is one process that waits on a Unix socket. Pick a request and follow it from the client to the answer and out to the viewer.</p>
+  <div class="flowtabs" role="group" aria-label="Choose a request">
+    <button type="button" data-flow="hit" aria-pressed="true">GET, key is cached</button>
+    <button type="button" data-flow="miss" aria-pressed="false">GET, key is missing</button>
+    <button type="button" data-flow="full" aria-pressed="false">GET, missing and cache is full</button>
+  </div>
+  <div class="flow" id="flowNodes"></div>
+  <ol class="steps" id="flowSteps"></ol>
+</section>
+
+<section id="examples">
+  <h2>Worked examples</h2>
+  <p class="lede">Each one loads into the simulator above. Step through it and compare the two panels.</p>
+  <div class="examples" id="exList"></div>
+</section>
+
+<section id="code">
+  <h2>Where this lives in the code</h2>
+  <div class="prose">
+    <p><code>c/main/study/lru_lfu.c</code> holds both policies in one file you can read top to bottom. The whole difference between them is this function:</p>
+  </div>
+<pre>static void touch(Cache *c, Entry *e) {
+    Bucket *old = e->bucket, *dest = old;       /* LRU: same bucket */
+    if (c->policy == LFU) { dest = bucket_after(c, old, old->freq + 1); if (!dest) return; }
+    entry_unlink(e); bucket_push(dest, e);      /* newest end */
+    if (dest != old) bucket_drop_if_empty(c, old);
+}</pre>
+  <pre>cc -std=c11 -Wall -Wextra -o lru_lfu c/main/study/lru_lfu.c &amp;&amp; ./lru_lfu</pre>
+  <div class="tbl">
+    <table>
+      <thead><tr><th></th><th>LRU</th><th>LFU</th></tr></thead>
+      <tbody>
+        <tr><td>Buckets</td><td>One, holding everything</td><td>One per use count</td></tr>
+        <tr><td>On a hit</td><td>Move to the newest end</td><td>Move to the next bucket up</td></tr>
+        <tr><td>Victim</td><td>Oldest item</td><td>Oldest item in the lowest bucket</td></tr>
+        <tr><td>Good when</td><td>What was used lately will be used again</td><td>A few keys stay popular for a long time</td></tr>
+        <tr><td>Weak when</td><td>A big one-time scan pushes out popular keys</td><td>Old popularity never fades, so new keys get evicted first</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+
+  /* ---------- the cache model (same rules as c/main/study/lru_lfu.c) ---------- */
+  function order(map, policy) {
+    var list = Array.from(map, function (kv) { return { key: kv[0], freq: kv[1].freq, stamp: kv[1].stamp }; });
+    list.sort(function (a, b) {
+      if (policy === "LFU" && a.freq !== b.freq) return a.freq - b.freq;
+      return a.stamp - b.stamp;
+    });
+    return list;
+  }
+  function run(seq, cap, policy) {
+    var m = new Map(), t = 0, hits = 0, misses = 0, evictions = 0, last = null;
+    seq.forEach(function (key) {
+      t++;
+      var e = m.get(key);
+      if (e) {
+        hits++;
+        var before = e.freq;
+        e.stamp = t;
+        if (policy === "LFU") e.freq++;
+        last = { type: "hit", key: key, before: before, after: e.freq, t: t };
+      } else {
+        misses++;
+        var gone = null, goneInfo = null, wasFull = m.size === cap;
+        if (wasFull) {
+          var v = order(m, policy)[0];
+          goneInfo = { freq: v.freq, stamp: v.stamp };
+          gone = v.key; m.delete(gone); evictions++;
+        }
+        m.set(key, { freq: 1, stamp: t });
+        last = { type: "miss", key: key, evicted: gone, goneInfo: goneInfo, wasFull: wasFull, t: t };
+      }
+    });
+    return { list: order(m, policy), size: m.size, hits: hits, misses: misses, evictions: evictions, last: last, t: t };
+  }
+
+  /* ---------- simulator ---------- */
+  var seq = [], pos = 0, cap = 3, timer = null;
+
+  function load() {
+    var words = $("seq").value.toUpperCase().split(/[\s,]+/).filter(Boolean).slice(0, 40);
+    cap = Math.max(1, Math.min(6, parseInt($("cap").value, 10) || 3));
+    $("cap").value = cap;
+    seq = words; pos = 0; stop(); render();
+  }
+  function stop() { if (timer) { clearInterval(timer); timer = null; } $("play").textContent = "Play"; }
+
+  function slotsHTML(res, policy, prev) {
+    var html = "", victim = res.size === cap ? 0 : -1;
+    if (res.size) victim = 0;
+    for (var i = 0; i < cap; i++) {
+      var e = res.list[i];
+      if (!e) { html += '<div class="slot"></div>'; continue; }
+      var fresh = prev && !prev.some(function (p) { return p.key === e.key && p.freq === e.freq && p.stamp === e.stamp; });
+      html += '<div class="slot full' + (i === 0 ? " victim" : "") + (fresh ? " fresh" : "") + '">' +
+        (i === 0 ? '<span class="vlabel">victim</span>' : "") +
+        '<span class="k">' + esc(e.key) + '</span>' +
+        '<span class="f">' + (policy === "LFU" ? "used " + e.freq + "x" : "age " + (res.t - e.stamp)) + '</span></div>';
+    }
+    return html;
+  }
+  function esc(s) { return s.replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+
+  function story(res, policy) {
+    var l = res.last;
+    if (!l) return "No requests yet. Press Step.";
+    var name = policy, k = "<b>" + esc(l.key) + "</b>";
+    if (l.type === "hit") {
+      return '<span class="badge hit">HIT</span>' + k + " is in the cache. " +
+        (policy === "LFU" ? "Its use count goes " + l.before + " to " + l.after + ", so it moves up to the " + l.after + "x bucket."
+                          : "It moves to the newest end.");
+    }
+    var s = '<span class="badge miss">MISS</span>' + k + " is not cached. ";
+    if (!l.wasFull) return s + "There is a free slot, so " + k + " is fetched from the slow source and stored.";
+    var why = policy === "LFU"
+      ? "The lowest bucket is " + l.goneInfo.freq + "x, and <b>" + esc(l.evicted) + "</b> is the oldest in it."
+      : "<b>" + esc(l.evicted) + "</b> was used longest ago.";
+    return s + "The cache is full. " + why + " " + name + " evicts <b>" + esc(l.evicted) + "</b>, then stores " + k + ".";
+  }
+
+  function render() {
+    var done = seq.slice(0, pos), prevSeq = seq.slice(0, Math.max(0, pos - 1));
+    ["LRU", "LFU"].forEach(function (policy) {
+      var id = policy.toLowerCase();
+      var res = run(done, cap, policy), prev = pos ? run(prevSeq, cap, policy).list : null;
+      $("s-" + id).innerHTML = slotsHTML(res, policy, prev);
+      var st = $("t-" + id);
+      st.innerHTML = story(res, policy);
+      st.className = "story" + (res.last ? " " + res.last.type : "");
+      var total = res.hits + res.misses, rate = total ? Math.round(res.hits * 100 / total) : 0;
+      $("b-" + id).style.width = rate + "%";
+      $("c-" + id).innerHTML = "<span>hits " + res.hits + "</span><span>misses " + res.misses + "</span><span>evictions " + res.evictions + "</span><span>hit rate " + rate + "%</span>";
+      render[id] = res;
+    });
+    var strip = "";
+    seq.forEach(function (k, i) {
+      strip += '<span class="rq' + (i < pos ? " done" : "") + (i === pos - 1 ? " now" : "") + '">' + esc(k) + "</span>";
+    });
+    $("strip").innerHTML = strip || '<span class="rq">no requests</span>';
+    $("back").disabled = pos === 0;
+    $("step").disabled = pos >= seq.length;
+    banner();
+  }
+
+  function banner() {
+    var a = render.lru, b = render.lfu, el = $("banner");
+    el.className = "banner";
+    if (!a.last) { el.textContent = "Both caches start empty. Step through the requests to see them make the same choices, until they don't."; return; }
+    var sameEvict = (a.last.evicted || null) === (b.last.evicted || null) && a.last.type === b.last.type;
+    if (!sameEvict) {
+      el.className = "banner diff";
+      el.innerHTML = "<b>They split here.</b> " + describe(a.last, "LRU") + " " + describe(b.last, "LFU");
+    } else if (a.hits !== b.hits) {
+      el.innerHTML = "This request went the same way in both, but the scores differ: LRU has " + a.hits + " hits, LFU has " + b.hits + ". An earlier choice caused it.";
+    } else {
+      el.textContent = "Same outcome in both so far (" + a.hits + " hits, " + a.misses + " misses).";
+    }
+    if (pos >= seq.length && seq.length) {
+      var w = a.hits === b.hits ? "tied" : (a.hits > b.hits ? "LRU wins" : "LFU wins");
+      el.innerHTML += " <b>Finished: " + w + " (" + a.hits + " vs " + b.hits + " hits).</b>";
+    }
+  }
+  function describe(l, name) {
+    if (l.type === "hit") return name + " had a hit on " + esc(l.key) + ".";
+    if (l.evicted) return name + " missed and evicted " + esc(l.evicted) + ".";
+    return name + " missed and used a free slot.";
+  }
+
+  $("load").addEventListener("click", load);
+  $("seq").addEventListener("keydown", function (e) { if (e.key === "Enter") load(); });
+  $("cap").addEventListener("keydown", function (e) { if (e.key === "Enter") load(); });
+  $("step").addEventListener("click", function () { if (pos < seq.length) { pos++; render(); } else stop(); });
+  $("back").addEventListener("click", function () { stop(); if (pos > 0) { pos--; render(); } });
+  $("reset").addEventListener("click", function () { stop(); pos = 0; render(); });
+  $("play").addEventListener("click", function () {
+    if (timer) { stop(); return; }
+    if (pos >= seq.length) pos = 0;
+    $("play").textContent = "Pause"; render();
+    timer = setInterval(function () { if (pos < seq.length) { pos++; render(); } if (pos >= seq.length) stop(); }, 1100);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-add]"), function (b) {
+    b.addEventListener("click", function () {
+      stop(); seq = seq.slice(0, pos); seq.push(b.getAttribute("data-add")); pos = seq.length;
+      $("seq").value = seq.join(" "); render();
+    });
+  });
+  document.addEventListener("keydown", function (e) {
+    if (/input|select|textarea/i.test(e.target.tagName)) return;
+    if (e.key === "ArrowRight") $("step").click();
+    if (e.key === "ArrowLeft") $("back").click();
+  });
+
+  /* ---------- request flow ---------- */
+  var NODES = [
+    { id: "client", n: "1", t: "Client", d: "cachectl or the viewer" },
+    { id: "sock", n: "2", t: "Unix socket", d: "a local file, text lines" },
+    { id: "poll", n: "3", t: "poll() loop", d: "one process serves everyone" },
+    { id: "cache", n: "4", t: "Cache", d: "hash lookup, then the policy" },
+    { id: "back", n: "5", t: "Backend", d: "the slow source" },
+    { id: "evt", n: "6", t: "Event stream", d: "EVT lines to subscribers" },
+    { id: "view", n: "7", t: "Viewer", d: "draws slots and counters" }
+  ];
+  var FLOWS = {
+    hit: { on: ["client", "sock", "poll", "cache", "evt", "view"], steps: [
+      "The client writes <code>GET A</code> and a newline to the socket.",
+      "The daemon's <code>poll()</code> loop sees the socket is readable and reads the line.",
+      "The line is parsed and the cache looks <b>A</b> up in its hash table. It is there.",
+      "The policy runs <code>touch</code>: LRU moves A to the newest end, LFU moves A up one bucket. The hit counter goes up.",
+      "The daemon replies to the client with the value.",
+      "It also sends <code>EVT hit A</code> to every connection that sent <code>SUBSCRIBE</code>, and the viewer redraws."
+    ] },
+    miss: { on: ["client", "sock", "poll", "cache", "back", "evt", "view"], steps: [
+      "The client writes <code>GET B</code> to the socket and the <code>poll()</code> loop reads it.",
+      "The hash lookup finds nothing. The miss counter goes up.",
+      "The daemon asks the backend for B. This is the slow part a cache exists to avoid.",
+      "The cache has a free slot, so B is stored with a use count of 1 at the newest end.",
+      "The reply goes back to the client.",
+      "The viewer receives <code>EVT miss B</code> and <code>EVT insert B</code>."
+    ] },
+    full: { on: ["client", "sock", "poll", "cache", "back", "evt", "view"], steps: [
+      "The client writes <code>GET D</code> and the daemon reads it.",
+      "The lookup misses and the cache is full, so something must go.",
+      "The victim is the oldest item in the lowest bucket. LRU and LFU can name different keys here.",
+      "The victim is removed from the hash table and its bucket. The eviction counter goes up.",
+      "D comes from the backend and is stored as the newest item with a use count of 1.",
+      "The viewer receives <code>EVT miss D</code>, <code>EVT evict X</code> and <code>EVT insert D</code> in that order, and highlights each one."
+    ] }
+  };
+  function showFlow(name) {
+    var f = FLOWS[name];
+    $("flowNodes").innerHTML = NODES.map(function (n) {
+      return '<div class="node' + (f.on.indexOf(n.id) >= 0 ? " on" : "") + '"><span class="n">' + n.n + '</span><b>' + n.t + '</b><small>' + n.d + '</small></div>';
+    }).join("");
+    $("flowSteps").innerHTML = f.steps.map(function (s) { return "<li>" + s + "</li>"; }).join("");
+    Array.prototype.forEach.call(document.querySelectorAll("[data-flow]"), function (b) {
+      b.setAttribute("aria-pressed", String(b.getAttribute("data-flow") === name));
+    });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll("[data-flow]"), function (b) {
+    b.addEventListener("click", function () { showFlow(b.getAttribute("data-flow")); });
+  });
+
+  /* ---------- worked examples ---------- */
+  var EXAMPLES = [
+    { title: "A used twice, then a new key", seq: "A A B C D A", cap: 3,
+      why: "A is used twice and B and C once. When D arrives, LRU throws out A because A was touched longest ago. LFU throws out B, because A has been used more. The last request for A is then a miss for LRU and a hit for LFU." },
+    { title: "Hot keys and a one-time scan", seq: "A B A B C D E A B", cap: 3,
+      why: "A and B are popular. C, D and E are each requested once. LRU lets the scan push A and B out. LFU keeps them because their use count is higher, and throws out the one-time keys instead." },
+    { title: "Old popularity that never fades", seq: "A A A A C D C D C D", cap: 2,
+      why: "A was used four times and then never again. LFU keeps A forever and fights over the one free slot with C and D, so every request for them misses. LRU forgets A, keeps C and D, and hits on every request after the first two." },
+  ];
+  function winnerNote(e) {
+    var s = e.seq.split(" "), a = run(s, e.cap, "LRU"), b = run(s, e.cap, "LFU");
+    var w = a.hits === b.hits ? "Tie" : (a.hits > b.hits ? "LRU wins" : "LFU wins");
+    return w + ", " + Math.max(a.hits, b.hits) + " hits to " + Math.min(a.hits, b.hits) + ".";
+  }
+  $("exList").innerHTML = EXAMPLES.map(function (e, i) {
+    return '<article class="ex"><h3>' + e.title + '</h3><div class="meta">capacity ' + e.cap + ' &middot; ' + e.seq + '</div><p>' + e.why +
+      '</p><p class="win"><b>' + winnerNote(e) + '</b></p><button type="button" data-ex="' + i + '">Load in simulator</button></article>';
+  }).join("");
+  Array.prototype.forEach.call(document.querySelectorAll("[data-ex]"), function (b) {
+    b.addEventListener("click", function () {
+      var e = EXAMPLES[+b.getAttribute("data-ex")];
+      $("seq").value = e.seq; $("cap").value = e.cap; load();
+      $("sim").scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+
+  load();
+  showFlow("hit");
+})();
+</script>
+</body>
+</html>

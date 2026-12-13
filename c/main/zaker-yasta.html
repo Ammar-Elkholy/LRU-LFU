@@ -1,0 +1,2473 @@
+<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ذاكر ياسطا - LRU و LFU Caching Daemon من الصفر</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/* Idea: a lab notebook sitting next to a terminal. Paper + ink for reading, dark terminal blocks for everything that is code. */
+:root {
+  --bg: #f4f1ea;
+  --panel: #fffdf8;
+  --ink: #1b2126;
+  --muted: #5a646b;
+  --line: #d8d3c6;
+  --code-bg: #ece8dc;
+  --lru: #1f6f8b;
+  --lfu: #b4570d;
+  --hit: #1c7a3e;
+  --evict: #b3261e;
+  --lru-tint: #e0eef3;
+  --lfu-tint: #f9e8d7;
+  --hit-tint: #e1f2e6;
+  --evict-tint: #f8e3e1;
+  --term-bg: #0e1318;
+  --term-ink: #cfd6dd;
+  --font-body: "IBM Plex Sans Arabic", system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
+  --font-en: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12171b; --panel: #1a2126; --ink: #e6eaec; --muted: #9aa6ae; --line: #313c43; --code-bg: #20282e;
+    --lru: #5ec0de; --lfu: #f0a05a; --hit: #5fd08a; --evict: #ff8a80;
+    --lru-tint: #17303a; --lfu-tint: #3a2616; --hit-tint: #173424; --evict-tint: #3d1d1b;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #12171b; --panel: #1a2126; --ink: #e6eaec; --muted: #9aa6ae; --line: #313c43; --code-bg: #20282e;
+  --lru: #5ec0de; --lfu: #f0a05a; --hit: #5fd08a; --evict: #ff8a80;
+  --lru-tint: #17303a; --lfu-tint: #3a2616; --hit-tint: #173424; --evict-tint: #3d1d1b;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 76px; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 17px/1.85 var(--font-body); overflow-wrap: anywhere; }
+h1, h2, h3 { margin: 0; line-height: 1.35; text-wrap: balance; }
+h1 { font-size: clamp(1.9rem, 5vw, 2.8rem); font-weight: 700; }
+h2 { font-size: 1.55rem; font-weight: 700; }
+h3 { font-size: 1.1rem; font-weight: 600; margin-top: 8px; }
+p { margin: 0; }
+a { color: var(--lru); }
+code, kbd, .mono { font-family: var(--font-mono); font-size: .88em; direction: ltr; unicode-bidi: isolate; }
+code, kbd { background: var(--code-bg); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; }
+kbd { border-bottom-width: 2px; }
+/* ==== BILINGUAL CONVENTION (all sections) ====
+   1. Arabic blocks (p, li, .tldr, td/th, quiz text, widget captions, story lines) contain NO Latin letters.
+      Technical terms are written in Arabic letters (كاش، هِت، ميس، باك إند، كاباسيتي، إيفيكشن...).
+      Code identifiers/keys/paths go in <code>; LTR widgets (keys, slots, terminal) stay dir=ltr.
+   2. Right after each Arabic block, ONE English line:  <span class="en tx" dir="ltr">Plain English with the real terms (cache, hit, miss, LRU).</span>
+      Headings keep the older mono ".en" (no .tx). In JS: ENL(text) returns that span as an HTML string, enEl(text) as an element,
+      md(text) escapes and turns `x` into <code>x</code>. Quiz data adds qe / oe[] / we (English question, options, explanation).
+   Example:  <p>الكاش ده الفريزر بتاعك.<span class="en tx" dir="ltr">A cache is your freezer.</span></p>
+*/
+.en { display: block; direction: ltr; text-align: start; font-family: var(--font-mono); font-size: .8rem; color: var(--muted); font-weight: 400; }
+.en.tx { font-family: var(--font-en); font-size: .9rem; line-height: 1.55; margin-top: 4px; }
+.widget > .wt .en.tx { flex-basis: 100%; color: var(--muted); font-size: .9rem; }
+.opt .en.tx, .fb .en.tx { font-size: .85rem; }
+.sec > header h2 { display: flex; flex-direction: column; }
+.toc li a { flex-wrap: wrap; }
+.toc li a .en { flex-basis: 100%; font-size: .68rem; margin-inline-start: 2.4rem; }
+.opt[aria-disabled="true"] { cursor: default; }
+button { font: inherit; font-size: .92rem; line-height: 1.4; cursor: pointer; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 6px 12px; min-height: 40px; }
+button:hover { border-color: var(--muted); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible, summary:focus-visible {
+  outline: 3px solid var(--lru); outline-offset: 2px; }
+input, select { font: inherit; font-size: 16px; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; min-height: 40px; max-width: 100%; }
+input[type="range"] { padding: 0; min-height: 28px; accent-color: var(--lru); width: 100%; }
+
+/* ---- page frame ---- */
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 1180px; margin: 0 auto; padding: 14px 16px 0; }
+.brand { font-family: var(--font-mono); font-size: .85rem; color: var(--muted); direction: ltr; }
+.hero { max-width: 1180px; margin: 0 auto; padding: 28px 16px 12px; }
+.hero p { max-width: 62ch; color: var(--muted); margin-top: 14px; font-size: 1.08rem; }
+.hero .badge-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
+.pill { font-family: var(--font-mono); font-size: .78rem; border: 1px solid var(--line); border-radius: 999px; padding: 2px 12px; color: var(--muted); background: var(--panel); direction: ltr; }
+.shell { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 36px; max-width: 1180px; margin: 0 auto; padding: 8px 16px 80px; align-items: start; }
+main { min-width: 0; display: flex; flex-direction: column; gap: 72px; }
+#engine-error { max-width: 1180px; margin: 16px auto 0; padding: 14px 16px; border: 2px solid var(--evict); background: var(--evict-tint); border-radius: 10px; font-weight: 600; }
+#engine-error[hidden] { display: none; }
+
+/* ---- table of contents ---- */
+.toc { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; }
+.toc-btn { display: none; width: 100%; text-align: start; font-weight: 600; }
+.toc ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; counter-reset: t; }
+.toc li a { display: flex; gap: 10px; align-items: baseline; padding: 4px 10px; border-radius: 8px; text-decoration: none; color: var(--muted); font-size: .95rem; line-height: 1.5; border-inline-start: 3px solid transparent; }
+.toc li a::before { counter-increment: t; content: counter(t, decimal-leading-zero); font-family: var(--font-mono); font-size: .75rem; }
+.toc li a:hover { color: var(--ink); background: var(--code-bg); }
+.toc li a.on { color: var(--ink); font-weight: 600; border-inline-start-color: var(--lru); background: var(--code-bg); }
+.toc li a.done::after { content: "تم"; margin-inline-start: auto; font-size: .7rem; color: var(--hit); border: 1px solid var(--hit); border-radius: 999px; padding: 0 7px; line-height: 1.5; }
+
+/* ---- sections ---- */
+.sec { display: flex; flex-direction: column; gap: 18px; }
+.sec > header { display: flex; align-items: baseline; gap: 14px; border-bottom: 2px solid var(--ink); padding-bottom: 8px; }
+.sec .num { font-family: var(--font-mono); font-size: 1.1rem; color: var(--lfu); font-weight: 600; direction: ltr; }
+.sec p, .sec li { max-width: 68ch; }
+.sec ul, .sec ol.plain { margin: 0; padding-inline-start: 22px; display: flex; flex-direction: column; gap: 8px; }
+.tldr { border-inline-start: 5px solid var(--lru); background: var(--panel); border-radius: 4px 10px 10px 4px; padding: 12px 16px; max-width: 68ch; }
+.tldr b.lbl { display: block; font-size: .8rem; color: var(--lru); letter-spacing: 0; margin-bottom: 2px; }
+.warn { border-inline-start-color: var(--evict); }
+.warn b.lbl { color: var(--evict); }
+.tag-lru { color: var(--lru); font-weight: 700; }
+.tag-lfu { color: var(--lfu); font-weight: 700; }
+.tbl { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+th, td { text-align: start; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; line-height: 1.6; }
+tr:last-child td { border-bottom: 0; }
+th { color: var(--muted); font-weight: 600; font-size: .82rem; background: var(--code-bg); }
+td.m code { background: none; border: 0; padding: 0; }
+td.m { font-family: var(--font-mono); font-size: .85rem; direction: ltr; text-align: left; white-space: nowrap; }
+
+/* ---- widgets ---- */
+.widget { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.widget > .wt { font-weight: 700; font-size: .95rem; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+.widget > .wt span { font-weight: 400; color: var(--muted); font-size: .85rem; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; color: var(--muted); min-width: 0; }
+.panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+.panel { border: 1px solid var(--line); border-top: 4px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.panel.lru { border-top-color: var(--lru); }
+.panel.lfu { border-top-color: var(--lfu); }
+.ptitle { font-weight: 700; font-size: .95rem; direction: ltr; text-align: left; }
+.panel.lru .ptitle { color: var(--lru); }
+.panel.lfu .ptitle { color: var(--lfu); }
+.strip { display: flex; gap: 6px; flex-wrap: wrap; direction: ltr; min-height: 34px; align-items: center; }
+.rq { font-family: var(--font-mono); border: 1px solid var(--line); border-radius: 6px; padding: 2px 10px; color: var(--muted); }
+.rq.done { color: var(--ink); background: var(--code-bg); }
+.rq.now { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.slots { display: flex; gap: 8px; direction: ltr; padding-top: 10px; }
+.slot { flex: 1 1 0; min-width: 0; height: 70px; border: 1px dashed var(--line); border-radius: 8px; display: flex; flex-direction: column; align-items: center; justify-content: center; font-family: var(--font-mono); position: relative; background: transparent; }
+.slot.full { border-style: solid; background: var(--code-bg); }
+.panel.lru .slot.full { background: var(--lru-tint); }
+.panel.lfu .slot.full { background: var(--lfu-tint); }
+.slot .k { font-size: 1.25rem; font-weight: 600; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px; }
+.slot .f { font-size: .72rem; color: var(--muted); }
+.slot.victim { border: 2px solid var(--evict); }
+.slot.victim::before { content: "next victim"; position: absolute; top: -10px; inset-inline-start: 6px; font-size: .6rem; background: var(--panel); color: var(--evict); padding: 0 4px; font-family: var(--font-mono); direction: ltr; }
+.slot.fresh, .chip.fresh { animation: pop .4s ease-out; }
+@keyframes pop { from { transform: scale(.8); opacity: .4; } to { transform: scale(1); opacity: 1; } }
+.axis { display: flex; justify-content: space-between; font-size: .75rem; color: var(--muted); direction: ltr; }
+.story { min-height: 4.4em; border-inline-start: 4px solid var(--line); padding-inline-start: 10px; font-size: .95rem; line-height: 1.7; }
+.story.hit { border-inline-start-color: var(--hit); }
+.story.miss { border-inline-start-color: var(--evict); }
+.badge { font-family: var(--font-mono); font-weight: 600; font-size: .75rem; padding: 1px 8px; border-radius: 5px; color: #fff; margin-inline-end: 6px; }
+.badge.hit { background: var(--hit); }
+.badge.miss { background: var(--evict); }
+.stats { font-family: var(--font-mono); font-size: .82rem; color: var(--muted); direction: ltr; text-align: left; }
+.verdict { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; background: var(--code-bg); min-height: 3em; }
+
+/* buckets */
+.bk-wrap { direction: ltr; display: flex; gap: 12px; align-items: stretch; overflow-x: auto; padding: 4px 2px 8px; min-height: 130px; }
+.bk-low { align-self: center; font-family: var(--font-mono); font-size: .8rem; color: var(--muted); white-space: nowrap; }
+.bk { border: 1px solid var(--line); border-top: 4px solid var(--lfu); border-radius: 8px; padding: 8px 10px; min-width: 96px; background: var(--lfu-tint); display: flex; flex-direction: column; gap: 6px; }
+.bk b { font-family: var(--font-mono); font-size: .85rem; }
+.bk small { color: var(--muted); font-size: .7rem; font-family: var(--font-mono); }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { font-family: var(--font-mono); border: 1px solid var(--line); border-radius: 6px; padding: 1px 9px; background: var(--panel); }
+.chip.victim { border: 2px solid var(--evict); color: var(--evict); font-weight: 600; }
+.arrow { align-self: center; color: var(--muted); font-family: var(--font-mono); }
+
+/* hash table */
+.slotrow { display: flex; gap: 8px; align-items: center; direction: ltr; font-family: var(--font-mono); font-size: .85rem; padding: 3px 8px; border-radius: 6px; border: 1px solid transparent; }
+.slotrow.hl { border-color: var(--lru); background: var(--lru-tint); }
+.slotrow .ix { color: var(--muted); min-width: 3ch; text-align: right; }
+.slotrow .ch { border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; background: var(--panel); }
+.slotrow .ch.col { border-color: var(--evict); color: var(--evict); }
+.slotrow.empty .ix { opacity: .6; }
+.trace { direction: ltr; text-align: left; font-family: var(--font-mono); font-size: .8rem; background: var(--term-bg); color: var(--term-ink); border-radius: 8px; padding: 10px 12px; white-space: pre-wrap; overflow-x: auto; margin: 0; line-height: 1.55; }
+.hashgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 4px 14px; }
+
+/* terminals */
+.term { direction: ltr; text-align: left; background: var(--term-bg); color: var(--term-ink); border-radius: 10px; font-family: var(--font-mono); font-size: .85rem; line-height: 1.55; padding: 12px; height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.term .cmd { color: #8fb4c9; }
+.term .r-hit { color: #5fd38d; } .term .r-miss { color: #e6c34a; } .term .r-ok { color: #5ec0de; } .term .r-err { color: #f0626b; } .term .r-plain { color: #cfd6dd; }
+.term .e-hit { color: #5fd38d; } .term .e-miss { color: #e6c34a; } .term .e-insert { color: #5ec0de; } .term .e-evict { color: #f0626b; } .term .e-delete { color: #d28be0; } .term .e-update { color: #6ea8fe; }
+.term .dim { color: #7d8790; }
+.prompt { display: flex; direction: ltr; gap: 8px; align-items: center; background: var(--term-bg); border-radius: 10px; padding: 4px 10px; }
+.prompt span { color: #5fd38d; font-family: var(--font-mono); }
+.prompt input { flex: 1; min-width: 0; background: transparent; border: 0; color: #e6eaec; font-family: var(--font-mono); outline-offset: 4px; }
+.chipbtn { font-family: var(--font-mono); font-size: .8rem; direction: ltr; padding: 3px 10px; min-height: 36px; }
+.chipbtn.bad { border-color: var(--evict); color: var(--evict); }
+
+/* code */
+.code { direction: ltr; text-align: left; background: var(--term-bg); color: var(--term-ink); border-radius: 10px; padding: 12px 0; font-family: var(--font-mono); font-size: .8rem; line-height: 1.6; overflow-x: auto; margin: 0; }
+.code .cl { display: block; padding: 0 14px; white-space: pre; }
+.code .cl.on { background: #1d3340; }
+.code .cm { color: #7d8790; }
+.code .nb { display: inline-block; margin-inline-start: 10px; min-width: 1.7em; text-align: center; border-radius: 999px; background: #e6c34a; color: #0e1318; font-weight: 700; font-size: .7rem; cursor: pointer; padding: 0 5px; line-height: 1.6; }
+.notes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.notes li { display: flex; gap: 10px; align-items: baseline; padding: 6px 10px; border-radius: 8px; border: 1px solid transparent; max-width: none; cursor: pointer; }
+.notes li.on { border-color: var(--lfu); background: var(--lfu-tint); }
+.notes li .n { flex: none; min-width: 1.8em; text-align: center; font-family: var(--font-mono); background: var(--ink); color: var(--bg); border-radius: 999px; font-size: .75rem; font-weight: 700; }
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.tabs button { font-family: var(--font-mono); direction: ltr; }
+.tabs button[aria-selected="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.cmdblock { display: flex; gap: 8px; align-items: stretch; direction: ltr; }
+.cmdblock pre { flex: 1; min-width: 0; margin: 0; background: var(--term-bg); color: var(--term-ink); border-radius: 10px; padding: 10px 14px; font-family: var(--font-mono); font-size: .82rem; line-height: 1.55; overflow-x: auto; }
+.cmdblock .out { color: #7d8790; }
+.cnote { font-size: .92rem; color: var(--muted); margin: -4px 0 4px; }
+.cmdblock button { align-self: flex-start; }
+
+/* diagrams */
+.steps { display: flex; gap: 8px; flex-wrap: wrap; }
+.steps button[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.proc { width: 100%; }
+.cl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.cli { border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 6px; font-size: .88rem; background: var(--panel); }
+.cli.ready { border-color: var(--lfu); background: var(--lfu-tint); }
+.cli label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.cli input[type="checkbox"] { width: 20px; height: 20px; min-height: 0; accent-color: var(--lfu); }
+.cli b { font-family: var(--font-mono); direction: ltr; text-align: start; }
+
+/* TUI host */
+.tui-host { display: flex; flex-direction: column; gap: 10px; }
+.keybtns { display: flex; flex-wrap: wrap; gap: 6px; direction: ltr; }
+.keybtns button { font-family: var(--font-mono); font-size: .8rem; padding: 4px 10px; min-height: 40px; display: flex; flex-direction: column; align-items: center; line-height: 1.3; }
+.keybtns button .ar { font-family: var(--font-body); direction: rtl; }
+.keybtns button .en { font-size: .7rem; }
+
+/* quiz */
+.quiz { border: 2px dashed var(--ink); border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 16px; background: var(--panel); }
+.quiz > h3 { margin: 0; font-size: 1.05rem; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+.quiz > h3 .sc { font-family: var(--font-mono); font-size: .85rem; color: var(--muted); direction: ltr; }
+.q { display: flex; flex-direction: column; gap: 8px; }
+.q .qt { font-weight: 600; max-width: 62ch; }
+.opts { display: flex; flex-direction: column; gap: 6px; }
+.opt { text-align: start; display: block; width: 100%; max-width: 62ch; line-height: 1.6; padding: 8px 14px; }
+.opt.right { border-color: var(--hit); background: var(--hit-tint); }
+.opt.wrong { border-color: var(--evict); background: var(--evict-tint); }
+.fb { max-width: 62ch; padding: 8px 14px; border-radius: 8px; background: var(--code-bg); border-inline-start: 4px solid var(--line); }
+.fb.right { border-inline-start-color: var(--hit); }
+.fb.wrong { border-inline-start-color: var(--evict); }
+.fb[hidden] { display: none; }
+.final-result { font-weight: 600; max-width: 62ch; }
+.big-score { font-family: var(--font-mono); font-size: 2.4rem; font-weight: 600; direction: ltr; text-align: start; }
+
+footer { max-width: 1180px; margin: 0 auto; padding: 0 16px 40px; color: var(--muted); font-size: .9rem; }
+
+@media (max-width: 959px) {
+  .shell { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .toc { top: 0; z-index: 20; background: var(--bg); padding: 8px 0; max-height: none; overflow: visible; }
+  .toc-btn { display: block; }
+  .toc ol { display: none; position: absolute; inset-inline: 0; top: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px; max-height: 60vh; overflow: auto; box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+  .toc.open ol { display: flex; }
+  main { gap: 56px; }
+}
+@media (max-width: 520px) {
+  body { font-size: 16px; }
+  .widget { padding: 12px; }
+  .slot { height: 62px; }
+  .slot .k { font-size: 1.05rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <span class="brand">LRU/LFU Caching Daemon / CSC4041</span>
+  <button type="button" id="theme-btn" aria-label="تبديل الوضع الفاتح والداكن">الوضع: تلقائي</button>
+</div>
+<div id="engine-error" role="alert" hidden>الإنجن مش اتحمّل. يعني الصفحة اتبنت غلط: شغّل الأمر <code>node scripts/build-docs.js</code> وافتح الملف <code>docs/zaker-yasta.html</code> مش ملف السورس. الشرح الثابت والكويزات شغالين، لكن الحاجات التفاعلية واقفة.<span class="en tx" dir="ltr">The Engine failed to load, which means the page was built wrongly: run node scripts/build-docs.js and open docs/zaker-yasta.html, not the src file. The static text and quizzes still work, but the interactive parts are stopped.</span></div>
+
+<header class="hero">
+  <h1>ذاكر ياسطا</h1>
+  <p>شرح مشروع ديمون الكاش بتاع إل آر يو وإل إف يو من الصفر. افترضنا إنك مبتعرفش حاجة، ودي مش إهانة، ده اتفاق بينا: هنقولك كل حاجة بالراحة، وبشوية تريقة عشان الدماغ متتسطحش. كل قسم فيه حاجة تلعب بيها بإيدك وكويز في آخره. اللي بتشوفه شغال هنا هو نفس منطق كود لغة سي بالظبط، متنقل لجافاسكريبت.<span class="en tx" dir="ltr">A from-scratch walkthrough of the LRU/LFU Caching Daemon project. We assume you know nothing, which is not an insult, it is a deal: we explain everything slowly, with some teasing so your brain does not flatten. Every section has something to play with and a quiz at the end. What you see running here is exactly the same logic as the C code, ported to JavaScript.</span></p>
+  <div class="badge-row"><span class="pill">15 قسم</span><span class="pill">من غير ما تثبّت حاجة</span><span class="pill">الكود الحقيقي جوه الصفحة</span></div>
+</header>
+
+<div class="shell">
+<nav class="toc" id="toc" aria-label="فهرس الصفحة">
+  <button type="button" class="toc-btn" id="toc-btn" aria-expanded="false" aria-controls="toc-list">الفهرس (اضغط تتنقل)</button>
+  <ol id="toc-list"></ol>
+</nav>
+
+<main id="main">
+
+<!-- 1 -->
+<section class="sec" id="s1">
+  <header><span class="num">01</span><h2>يعني إيه كاش؟<span class="en">What is a Cache?</span></h2></header>
+  <p>تخيل إنك ساكن في شقة، وكل ما تحتاج بيضة تنزل السوبرماركت اللي في آخر الشارع. بيضة واحدة، رحلة كاملة، وترجع تعمل أومليت وتلاقي إنك محتاج ملح. الراجل ده أنت، والسوبرماركت هو الباك إند: كبير، فيه كل حاجة، بس بعيد وبطيء.<span class="en tx" dir="ltr">Imagine you live in a flat and every time you need an egg you walk to the supermarket at the end of the street. One egg, one full trip, and you come back to find you also need salt. You are that guy, and the supermarket is the backend: big, has everything, but far and slow.</span></p>
+  <p>الحل بتاع أي عاقل: تجيب شوية بيض وتحطهم في التلاجة. التلاجة صغيرة، لكن قريبة وسريعة. ودي بالظبط فكرة الكاش: الكاش هو الفريزر اللي بتخبّي فيه الأكل عشان متنزلش السوبرماركت كل خمس دقايق.<span class="en tx" dir="ltr">Any sane person buys some eggs and keeps them in the fridge. The fridge is small, but near and fast. That is exactly the idea of a Cache: a small, fast store where you keep what you need often, so you do not go to the slow source every few minutes.</span></p>
+  <div class="tldr"><b class="lbl">الكلام الدقيق</b>الكاش ذاكرة صغيرة وسريعة بنحطها قدام مصدر بطيء، وبتحتفظ فيها بنسخة من اللي اتطلب قريب. لو الطلب الجاي موجود عندها بنرد منها على طول، ولو مش موجود بنروح للمصدر البطيء ونحتفظ بنسخة.<span class="en tx" dir="ltr">The precise version: a Cache is a small, fast memory placed in front of a slow source. It keeps a copy of what was requested recently. If the next request is in it, we answer from it immediately; if not, we go to the slow source and keep a copy.</span></div>
+  <div class="tbl"><table>
+    <thead><tr><th>في المطبخ<span class="en tx" dir="ltr">In the kitchen</span></th><th>في المشروع<span class="en tx" dir="ltr">In the project</span></th></tr></thead>
+    <tbody>
+      <tr><td>السوبرماركت<span class="en tx" dir="ltr">The supermarket</span></td><td>الباك إند. عندنا هو بيعمل نفسه بطيء: كل رحلة ليه بتتحسب 50 ميلي ثانية "افتراضية"، من غير ما ننام فعلًا (الملف <code>c/main/src/backend.h</code>).<span class="en tx" dir="ltr">The backend. Here it only pretends to be slow: each trip is counted as a virtual 50 ms, without actually sleeping (see c/main/src/backend.h).</span></td></tr>
+      <tr><td>التلاجة<span class="en tx" dir="ltr">The fridge</span></td><td>الكاش نفسه. له كاباسيتي ثابتة، يعني عدد مفاتيح ميزيدش عنه.<span class="en tx" dir="ltr">The cache itself. It has a fixed capacity: a number of keys it never exceeds.</span></td></tr>
+      <tr><td>البيضة<span class="en tx" dir="ltr">The egg</span></td><td>الفاليو، واسمها على الرف هو الكي (زي <code>key7</code>).<span class="en tx" dir="ltr">The value; its name on the shelf is the key (for example key7).</span></td></tr>
+      <tr><td>الرحلة للسوبرماركت<span class="en tx" dir="ltr">The trip to the supermarket</span></td><td>الميس (هنفصّلها في القسم الجاي).<span class="en tx" dir="ltr">A miss (explained in the next section).</span></td></tr>
+    </tbody></table></div>
+  <div class="quiz" data-quiz="s1"></div>
+</section>
+
+<!-- 2 -->
+<section class="sec" id="s2">
+  <header><span class="num">02</span><h2>هِت وميس وليه بنهتم<span class="en">Hit, Miss and the hit rate</span></h2></header>
+  <p>فتحت التلاجة ولقيت البيضة؟ ده هِت، يومك حلو. فتحتها ولقيت مكان البيضة فاضي وفضل ريحة بس؟ ده ميس، البس الجزمة وانزل. بنقيس الأداء كله بنسبة واحدة اسمها هِت ريت:<span class="en tx" dir="ltr">You opened the fridge and the egg is there? That is a hit, nice day. The spot is empty and only the smell is left? That is a miss, put your shoes on. We measure all performance with one ratio, the hit rate:</span></p>
+  <div class="tldr"><b class="lbl">القانون</b><code>hit rate = hits / (hits + misses)</code>. كل هِت وفّر عليك رحلة للباك إند، والمشروع بيحسبها <code>saved_ms = hits × 50</code> (بتلاقيها في رد الأمر <code>STATS</code>).<span class="en tx" dir="ltr">The rule: every hit saves you one backend trip, and the project counts the saved time as saved_ms = hits x 50 (you will find it in the STATS reply).</span></div>
+  <p>مثال سريع: 100 طلب، 80 منهم هِت. يبقى نسبة الهِت 80%، والميسات 20 بس، يعني 20 رحلة بدل 100. جرّب بنفسك، وشوف الفرق لما الرقم يطلع من 50% لـ 95%:<span class="en tx" dir="ltr">Quick example: 100 requests, 80 of them hits. The hit rate is 80% and there are only 20 misses, so 20 trips instead of 100. Try it yourself and watch the difference as the number goes from 50% to 95%:</span></p>
+  <div class="widget" id="w-calc">
+    <div class="wt">حاسبة الكاش<span>الفرضية: الرد من الكاش سريع جدًا لدرجة إننا بنعتبره صفر</span><span class="en tx" dir="ltr">Cache calculator. Assumption: a reply from the cache is so fast we count it as zero.</span></div>
+    <div class="row">
+      <label class="field" style="flex:1 1 220px">عدد الطلبات: <b id="c-n-v"></b><input type="range" id="c-n" min="10" max="10000" step="10" value="1000"><span class="en tx" dir="ltr">Number of requests</span></label>
+      <label class="field" style="flex:1 1 220px">نسبة الهِت: <b id="c-h-v"></b><input type="range" id="c-h" min="0" max="100" step="1" value="80"><span class="en tx" dir="ltr">Hit rate</span></label>
+      <label class="field" style="flex:1 1 220px">زمن رحلة الباك إند بالميلي ثانية: <b id="c-ms-v"></b><input type="range" id="c-ms" min="1" max="500" step="1" value="50"><span class="en tx" dir="ltr">Backend trip time in ms</span></label>
+    </div>
+    <div class="tbl"><table><tbody id="c-out"></tbody></table></div>
+  </div>
+  <div class="quiz" data-quiz="s2"></div>
+</section>
+
+<!-- 3 -->
+<section class="sec" id="s3">
+  <header><span class="num">03</span><h2>لما الكاش يتملى: الإيفيكشن<span class="en">When the cache is full: Eviction</span></h2></header>
+  <p>التلاجة ليها حدود. جبت كيس جبنة جديد وهي مليانة؟ لازم ترمي حاجة، مفيش معجزات. الكاش كده بالظبط: الكاباسيتي ثابتة، فلما يجيله مفتاح جديد وهو مليان لازم يطرد واحد قديم. الطرد ده اسمه إيفيكشن، والقاعدة اللي بتقرر مين يتطرد اسمها بوليسي الإيفيكشن. بالمشروع عندنا اتنين: <span class="tag-lru">إل آر يو</span> و <span class="tag-lfu">إل إف يو</span>، وهنقابلهم في القسمين الجايين.<span class="en tx" dir="ltr">The fridge has limits. You bought a new bag of cheese and it is already full? You have to throw something out, no miracles. A cache is exactly like that: its capacity is fixed, so when a new key arrives and the cache is full, it must evict an old one. That is called eviction, and the rule deciding who gets evicted is the eviction policy. This project has two, LRU and LFU, which we meet in the next two sections.</span></p>
+  <div class="tldr warn"><b class="lbl">انتبه</b>الطرد بيحصل في حالة واحدة بس: الكاش مليان <b>و</b> المفتاح الجديد مش موجود. لو المفتاح موجود أصلًا (ده تحديث) بنغيّر قيمته من غير ما نطرد حد، ولو فيه مكان فاضي ندخل من غير طرد.<span class="en tx" dir="ltr">Careful: eviction happens in one case only, when the cache is full AND the new key is not already in it. If the key already exists (an update) we just change its value without evicting anyone, and if there is a free slot we insert without evicting.</span></div>
+  <p>جرّب بنفسك: الكاش ده إل آر يو سعته 3. اضغط على الحروف عشان تعمل <code>GET</code> وتتفرج مين بيتطرد ومين بيفضل.<span class="en tx" dir="ltr">Try it yourself: this is an LRU cache with capacity 3. Press the letters to send a GET and watch who gets evicted and who stays.</span></p>
+  <div class="widget" id="w-play"></div>
+  <div class="quiz" data-quiz="s3"></div>
+</section>
+
+<!-- 4 -->
+<section class="sec" id="s4">
+  <header><span class="num">04</span><h2>إل آر يو بالراحة<span class="en">LRU step by step</span></h2></header>
+  <p><span class="tag-lru">إل آر يو</span> يعني "الأقل استخدامًا في الفترة الأخيرة". فلسفته بسيطة وقاسية: "اللي ملمستوش من زمان، ميلزمنيش". زي الصاحب اللي مبيكلمكش من سنة وفجأة ظهر يطلب منك فلوس: هو أول واحد يتشال من القايمة.<span class="en tx" dir="ltr">LRU means Least Recently Used. Its philosophy is simple and harsh: if you have not touched it for a long time, I do not need it. Like the friend who has not called for a year and suddenly shows up asking for money: he is the first one removed from the list.</span></p>
+  <p>تقنيًا: كل ما مفتاح يتستخدم (هِت أو تحديث) بينتقل لطرف "الأمان" في الطابور، والمفتاح اللي في الطرف التاني هو اللي قعد أطول وقت من غير استخدام، فهو الضحية. ده كله من غير ما نعدّ حاجة، بس ترتيب.<span class="en tx" dir="ltr">Technically: whenever a key is used (a hit or an update) it moves to the safe end of the queue. The key at the other end has gone unused the longest, so it is the victim. No counting involved, only ordering.</span></p>
+  <p>التسلسل المشهور اللي هنمشي عليه: <code>A A B C D A</code> والسعة 3. اضغط "اللي بعده" واحدة واحدة وراقب الصف: الضحية دايمًا أول خانة من الشمال (الخانات مرسومة من الشمال لليمين زي التيرمنال).<span class="en tx" dir="ltr">The famous sequence we will follow: A A B C D A with capacity 3. Press "Next" one step at a time and watch the row: the victim is always the first slot on the left (slots are drawn left to right, like a terminal).</span></p>
+  <div class="widget" id="w-lru"></div>
+  <div class="tldr"><b class="lbl">النتيجة</b>على التسلسل ده الإل آر يو طلّع <b>هِت واحد بس و5 ميسات</b>. لما <code>D</code> جه طرد <code>A</code> (لأن <code>A</code> كان أقدم واحد استُخدم)، ولما <code>A</code> رجع ملقاش نفسه. ظلمنا <code>A</code>؟ آه، لكن ده إل آر يو.<span class="en tx" dir="ltr">Result: on this sequence LRU gets only 1 hit and 5 misses. When D arrived it evicted A (the least recently used), and when A came back it was gone. Unfair to A? Yes, but that is LRU.</span></div>
+  <div class="quiz" data-quiz="s4"></div>
+</section>
+
+<!-- 5 -->
+<section class="sec" id="s5">
+  <header><span class="num">05</span><h2>إل إف يو بالراحة<span class="en">LFU step by step</span></h2></header>
+  <p><span class="tag-lfu">إل إف يو</span> يعني "الأقل تكرارًا في الاستخدام". هنا الفلسفة مختلفة: مش مهم آخر مرة إمتى، المهم "أنت مشهور قد إيه؟". زي ما بتبص على عدد المتابعين: اللي عنده 2 يعدّي، واللي عنده 1 يطلع برا. لكل مفتاح عدّاد (<code>x1</code> و <code>x2</code> وهكذا) بيزيد مع كل استخدام. لو اتنين متعادلين في العدّاد؟ بنطرد الأقدم فيهم.<span class="en tx" dir="ltr">LFU means Least Frequently Used. A different philosophy: when it was last used does not matter, only how popular you are. Like counting followers: someone with 2 passes, someone with 1 is out. Each key has a counter (x1, x2, ...) that grows with every use. If two keys tie on the counter? We evict the older one.</span></p>
+  <p>نفس التسلسل بالظبط، على الاتنين جنب بعض. الفرق هيظهر عند <code>D</code>: إل آر يو بيبص على "مين اتنسى"، وإل إف يو بيبص على "مين الأقل شعبية". جرّب كمان تكتب تسلسل بتاعك.<span class="en tx" dir="ltr">The exact same sequence, on both policies side by side. The difference shows up at D: LRU looks at who was forgotten, LFU looks at who is least popular. You can also type your own sequence.</span></p>
+  <div class="widget" id="w-both"></div>
+  <div class="tldr"><b class="lbl">النتيجة</b>الإل إف يو طلّع <b>2 هِت و4 ميسات</b> مقابل هِت واحد للإل آر يو، لأن <code>A</code> اتستخدم مرتين (<code>x2</code>) فمتطردش، واتطرد <code>B</code> (<code>x1</code> وأقدم واحد في الأقل عدّادًا).<span class="en tx" dir="ltr">Result: LFU gets 2 hits and 4 misses versus 1 hit for LRU, because A was used twice (x2) so it was not evicted, and B was evicted (x1 and the oldest among the lowest counters).</span></div>
+  <div class="tldr warn"><b class="lbl">ومفيش حاجة ببلاش</b>الإل إف يو له نقطة ضعف: المفاتيح اللي كانت مشهورة زمان بتفضل قاعدة محتلة الكاش حتى لو الناس نسيتها (نمط اسمه <code>shift</code>). والإل آر يو ضعيفه في نمط الـ<code>scan</code>: قراءة تسلسلية كبيرة بتكنس الكاش كله. لو المفاتيح أكتر من السعة، الاتنين بياخدوا صفر هِت في السكان.<span class="en tx" dir="ltr">Nothing is free: LFU has a weak spot, keys that were popular long ago keep occupying the cache even after people forget them (a pattern called shift). LRU is weak against scan: a big sequential read sweeps the whole cache. If the keys outnumber the capacity, both get 0 hits on a scan.</span></div>
+  <div class="quiz" data-quiz="s5"></div>
+</section>
+
+<!-- 6 -->
+<section class="sec" id="s6">
+  <header><span class="num">06</span><h2>فكرة الباكتس<span class="en">Buckets</span></h2></header>
+  <p>سؤال بسيط يوجع الدماغ: إزاي الكاش يعرف مين الضحية من غير ما يلف على كل المفاتيح كل مرة؟ لو لف على 10 آلاف مفتاح عشان يطرد واحد، يبقى الكاش بقى أبطأ من السوبرماركت نفسه. الحل: الباكتس، أدراج مرتبة.<span class="en tx" dir="ltr">A simple question that hurts the brain: how does the cache know who the victim is without scanning every key each time? If it scanned 10 thousand keys to evict one, the cache would be slower than the supermarket itself. The fix: buckets, ordered drawers.</span></p>
+  <div class="tldr"><b class="lbl">الفكرة الوحيدة اللي الملف كله مبني عليها</b>كل مفتاح بيقعد في باكت بيجمع المفاتيح اللي اتستخدمت نفس عدد المرات، والباكتس نفسها مرتبة من الأقل استخدامًا للأكتر. والضحية دايمًا هي <b>أقدم مفتاح في أقل باكت</b> (<code>lowest.oldest</code>). السياسات الاتنين بيختلفوا في سطر واحد بس: إيه اللي يحصل للمفتاح لما يتستخدم (<code>touch()</code>).<span class="en tx" dir="ltr">The one idea the whole file is built on: every key sits in a bucket that groups the keys used the same number of times, and the buckets are ordered from least used to most used. The victim is always the oldest key in the lowest bucket (lowest.oldest). The two policies differ in a single line only: what happens to a key when it is used (touch()).</span></div>
+  <ul>
+    <li><span class="tag-lru">إل آر يو</span>: كل المفاتيح في باكت واحد. الاستخدام بيودّي المفتاح لطرف "الأحدث" في نفس الباكت.<span class="en tx" dir="ltr">LRU: all keys live in one bucket. A use sends the key to the "newest" end of the same bucket.</span></li>
+    <li><span class="tag-lfu">إل إف يو</span>: الاستخدام بينقل المفتاح للباكت اللي بعده (<code>x2</code> يبقى <code>x3</code>). لو الباكت ده مش موجود بيتعمل، ولو القديم فضي بيتشال.<span class="en tx" dir="ltr">LFU: a use moves the key to the next bucket (x2 becomes x3). If that bucket does not exist it is created, and if the old one is empty it is removed.</span></li>
+  </ul>
+  <p>وليه سريع؟ لأن كل خطوة بتحرّك كام بوينتر بس، من غير بحث ولا سورت. ده معنى <code>O(1)</code>: الوقت ثابت مهما كبر الكاش. شغّل الشكل اللي تحت، ده إل إف يو سعته 6 مرسوم من <code>cache.buckets()</code>، ومفاتيح كل باكت من الأقدم للأحدث:<span class="en tx" dir="ltr">And why is it fast? Because each step moves just a few pointers, with no search and no sort. That is what O(1) means: the time stays constant however big the cache gets. Run the figure below: an LFU cache of capacity 6 drawn from cache.buckets(), with the keys of each bucket from oldest to newest.</span></p>
+  <div class="widget" id="w-buckets"></div>
+  <div class="quiz" data-quiz="s6"></div>
+</section>
+
+<!-- 7 -->
+<section class="sec" id="s7">
+  <header><span class="num">07</span><h2>الهاش تيبل<span class="en">The Hash Table</span></h2></header>
+  <p>لسه فيه مشكلة: لما يجيلك <code>GET key7</code> لازم تعرف في ثانية إذا كان موجود ولا لأ. لو بتدوّر على <code>key7</code> بالمرور على كل المفاتيح واحد واحد، يبقى كأنك بتدوّر على رقم في دليل التليفونات من الصفحة الأولى. الهاش تيبل بتحل الموضوع: بتحوّل اسم المفتاح لرقم، والرقم ده هو "رقم الشباك" اللي المفتاح قاعد فيه.<span class="en tx" dir="ltr">There is still a problem: when GET key7 arrives you must know within a second whether it exists. If you look for key7 by walking over all keys one by one, it is like searching a phone book from page one. The hash table solves it: it turns the key name into a number, and that number is the "window number" where the key sits.</span></p>
+  <div class="tldr"><b class="lbl">الكلام الدقيق</b>الدالة اسمها <code>djb2</code>: <code>h = 5381</code>، وبعدين لكل حرف <code>h = h*33 + char</code>. بعد كده <code>slot = h % nslots</code>. وعدد السلوتس عندنا ثابت = <b>2 × الكاباسيتي</b>.<span class="en tx" dir="ltr">The precise version: the function is called djb2: h = 5381, then for each character h = h*33 + char. After that slot = h % nslots. The number of slots here is fixed at 2 x capacity.</span></div>
+  <p>وبما إن الدنيا فيها ناس كتير والشبابيك قليلة، أكيد اتنين مفاتيح هيطلعوا لنفس الشباك. ده اسمه كولّيجن، وحلّه بسيط: الشباك بيمسك سلسلة (لينكد ليست) من المفاتيح. وبما إن السلوتس ضعف السعة، السلاسل بتفضل قصيرة.<span class="en tx" dir="ltr">Since there are many keys and few windows, two keys will surely land on the same window. That is a collision, and the fix is simple: the window holds a chain, a linked list of keys. Because the slots are double the capacity, the chains stay short.</span></p>
+  <div class="widget" id="w-hash"></div>
+  <div class="quiz" data-quiz="s7"></div>
+</section>
+
+<!-- 8 -->
+<section class="sec" id="s8">
+  <header><span class="num">08</span><h2>يعني إيه ديمون<span class="en">What is a Daemon</span></h2></header>
+  <p>مفيش شياطين هنا، اهدأ. الديمون هو برنامج بيشتغل في الخلفية من غير ما يكون ماسك التيرمنال بتاعك. زي موظف الأمن بتاع الليل: مش بتشوفه، بس هو قاعد مستني. لما تقفل التيرمنال يفضل شغال.<span class="en tx" dir="ltr">No demons here, relax. A daemon is a program that runs in the background without holding your terminal. Like the night security guard: you do not see him, but he is sitting there waiting. When you close the terminal it keeps running.</span></p>
+  <p>السؤال: إزاي برنامج يتحول لديمون؟ الملف <code>c/main/src/daemonize.c</code> بيعمل ده في 3 حركات تقيلة (اضغط على الخطوات):<span class="en tx" dir="ltr">The question: how does a program become a daemon? The file c/main/src/daemonize.c does it in 3 heavy moves (click the steps):</span></p>
+  <div class="widget" id="w-daemon"></div>
+  <p>وبعد ما بقى ديمون، إزاي نكلمه؟ بالسيجنالز. السيجنال رسالة من نظام التشغيل للبرنامج، زي "اقفل" أو "اكتب إحصائياتك". والسيجنال هاندلر عندنا بيعمل حاجة واحدة بس: يرفع علم (<code>server_stop()</code> بتحط <code>stop = 1</code>)، واللوب الرئيسية هي اللي بتشوف العلم وتقفل بنضافة. جرّب تبعت سيجنال:<span class="en tx" dir="ltr">Now that it is a daemon, how do we talk to it? With signals. A signal is a message from the operating system to the program, like "quit" or "write your stats". Our signal handler does only one thing: raise a flag (server_stop() sets stop = 1), and the main loop is the one that checks the flag and shuts down cleanly. Try sending a signal:</span></p>
+  <div class="widget" id="w-signals"></div>
+  <div class="quiz" data-quiz="s8"></div>
+</section>
+
+<!-- 9 -->
+<section class="sec" id="s9">
+  <header><span class="num">09</span><h2>يونكس سوكت و بول<span class="en">Unix Socket and poll()</span></h2></header>
+  <p>الديمون شغال، والعملاء عايزين يكلموه. هيكلموه إزاي؟ مش بإيميل. بيونكس دومين سوكت: ملف عنوانه زي <code>/tmp/cached.sock</code>، بتفتحه كأنه ملف عادي، لكن اللي على الناحية التانية برنامج بيرد. شغال على نفس الجهاز بس (مفيش شبكة)، وده بيخليه سريع وبسيط.<span class="en tx" dir="ltr">The daemon is running and the clients want to talk to it. How? Not by email. By a Unix domain socket: a file with an address like /tmp/cached.sock; you open it like a normal file, but the other side is a program that replies. It works on the same machine only (no network), which keeps it fast and simple.</span></p>
+  <p>طيب، لو 3 عملاء كلموه مع بعض؟ الحل الجبان: ثريد لكل عميل. الحل اللي اتبنى عليه المشروع: <b>ثريد واحد</b> و <code>poll()</code>. تخيل جرسون واحد في مطعم: بدل ما يقف عند كل ترابيزة ويستنى، بيبص على الأضواء، يشوف مين رفع إيده، وبعدين يروح لهم بالدور. <code>poll()</code> بتقول لنظام التشغيل: "نام لحد ما واحد من الفايل ديسكريبتورز دول يبقى عنده كلام (أو 500 ميلي ثانية تعدي)".<span class="en tx" dir="ltr">So what if 3 clients talk to it at once? The cowardly fix: one thread per client. The fix this project is built on: one thread and poll(). Imagine a single waiter in a restaurant: instead of standing at each table and waiting, he looks at the lights, sees who raised a hand, and goes to them in turn. poll() tells the operating system: "sleep until one of these file descriptors has something to say (or 500 ms pass)".</span></p>
+  <div class="tldr"><b class="lbl">ليه ده كويس</b>ثريد واحد بس هو اللي بيلمس الكاش، فمفيش لوكس ولا ريس كونديشن. وحاجة تانية: السلوت رقم 0 هو الليسنينج سوكت: لما يبقى جاهز يبقى فيه حد جديد عايز يتصل، فنعمل <code>accept_client()</code>؛ أما الباقي فهم عملاء متصلين وبنعمل <code>client_read()</code>.<span class="en tx" dir="ltr">Why this is good: only one thread touches the cache, so there are no locks and no race conditions. Also: slot 0 is the listening socket. When it is ready, someone new wants to connect, so we call accept_client(); the rest are connected clients and we call client_read().</span></div>
+  <div class="widget" id="w-poll"></div>
+  <div class="quiz" data-quiz="s9"></div>
+</section>
+
+<!-- 10 -->
+<section class="sec" id="s10">
+  <header><span class="num">10</span><h2>البروتوكول<span class="en">The Protocol</span></h2></header>
+  <p>البروتوكول هو اتفاق على الكلام: "لو قلتلك كذا هرد عليك كذا". عندنا أبسط اتفاق ممكن: سطر داخل، سطر خارج. نص عادي، تقدر تقراه بعينك وتكتبه بإيدك.<span class="en tx" dir="ltr">A protocol is an agreement on how to talk: "if I tell you this, I will answer that". Ours is the simplest agreement possible: one line in, one line out. Plain text you can read with your eyes and type by hand.</span></p>
+  <div class="tbl"><table>
+    <thead><tr><th>الطلب<span class="en tx" dir="ltr">Request</span></th><th>الرد<span class="en tx" dir="ltr">Reply</span></th></tr></thead>
+    <tbody>
+      <tr><td class="m"><code>GET key</code></td><td><code>HIT value</code> أو <code>MISS value</code>. في الميس الديمون بيجيب القيمة من الباك إند (بتطلع <code>value-of-key</code>) ويخزنها.<span class="en tx" dir="ltr">HIT value or MISS value. On a miss the daemon fetches the value from the backend (it comes out as value-of-key) and stores it.</span></td></tr>
+      <tr><td class="m"><code>SET key value</code></td><td><code>OK</code>. القيمة ممكن يبقى فيها مسافات. لو المفتاح موجود بيتحدّث من غير طرد.<span class="en tx" dir="ltr">OK. The value may contain spaces. If the key exists it is updated with no eviction.</span></td></tr>
+      <tr><td class="m"><code>DEL key</code></td><td><code>OK</code> أو <code>NOTFOUND</code><span class="en tx" dir="ltr">OK or NOTFOUND</span></td></tr>
+      <tr><td class="m"><code>STATS</code></td><td><code>hits=.. misses=.. evictions=.. size=N/CAP policy=.. saved_ms=..</code><span class="en tx" dir="ltr">The counters of the cache in one line.</span></td></tr>
+      <tr><td class="m"><code>DUMP</code></td><td><code>key:freq key:freq ...</code> الضحية الجاية أول واحد (والـ <code>freq</code> بصفر في إل آر يو)<span class="en tx" dir="ltr">The next victim comes first (and freq is 0 in LRU).</span></td></tr>
+      <tr><td class="m"><code>SUBSCRIBE</code></td><td><code>OK</code>، وبعدها سيل أسطر <code>EVT ...</code> (القسم الجاي)<span class="en tx" dir="ltr">OK, then a stream of EVT ... lines (next section).</span></td></tr>
+      <tr><td class="m">أي حاجة غلط<span class="en tx" dir="ltr">Anything invalid</span></td><td><code>ERR reason</code>. الديمون عمره ما يقع من كلام غلط.<span class="en tx" dir="ltr">ERR reason. The daemon never crashes on bad input.</span></td></tr>
+    </tbody></table></div>
+  <p>الحدود: المفتاح لحد 64 حرف من غير مسافات، والقيمة لحد 1024، والسطر لحد 2048. الأحرف الكبيرة والصغيرة في الأمر مش فارقة (<code>get</code> = <code>GET</code>).<span class="en tx" dir="ltr">Limits: a key up to 64 characters with no spaces, a value up to 1024, a line up to 2048. Upper and lower case in the command do not matter (get = GET).</span></p>
+  <p>اللي تحت ده ديمون حقيقي (نفس اللوجيك، شغال جوه الصفحة) سعته 3 وبيرد بنفس النصوص بالظبط. اكتب أو اضغط الأمثلة. ملحوظة: في الحقيقة بتكلمه بـ <code>cachectl</code> أو <code>nc -U</code>، هنا بنكلمه مباشرة. جرّب كمان الأخطاء (الأحمر).<span class="en tx" dir="ltr">What is below is a real daemon (same logic, running inside the page) with capacity 3, replying with exactly the same text. Type or click the examples. Note: in reality you talk to it with cachectl or nc -U; here we talk to it directly. Also try the errors (red).</span></p>
+  <div class="widget" id="w-term"></div>
+  <div class="quiz" data-quiz="s10"></div>
+</section>
+
+<!-- 11 -->
+<section class="sec" id="s11">
+  <header><span class="num">11</span><h2>الإيڤنتس<span class="en">Events</span></h2></header>
+  <p>الفيوير عايز يعرض كل اللي بيحصل في الكاش لايف. أبسط طريقة؟ يسأل كل 10 ميلي ثانية "إيه الأخبار؟". وده بيجيب الصداع للديمون ولنفسه. الطريقة الأذكى: الكاش يبقى نمّام. قلب الكاش مبيعرفش حاجة عن السوكتس، هو بس بينادي كولباك لما يحصل حاجة (<code>hit</code> و<code>miss</code> و<code>insert</code> و<code>update</code> و<code>evict</code> و<code>delete</code>). والسيرفر بيبعتها لأي عميل قال <code>SUBSCRIBE</code> على شكل سطر <code>EVT type key</code>.<span class="en tx" dir="ltr">The viewer wants to show everything happening in the cache live. The simplest way is to ask every 10 ms "any news?", which gives both the daemon and itself a headache. The smarter way: let the cache be a gossip. The cache core knows nothing about sockets; it just calls a callback when something happens (hit, miss, insert, update, evict, delete). The server forwards them to any client that said SUBSCRIBE, as a line EVT type key.</span></p>
+  <div class="tldr"><b class="lbl">الترتيب مهم</b>جيت ميس على كاش مليان بيطلّع بالترتيب: <code>miss</code> ثم <code>evict</code> ثم <code>insert</code>. والـ <code>evict</code> بتتبعت <b>قبل</b> ما الضحية تتشال فعلًا، عشان اللي بيتفرج يقدر يشوف بيانات الضحية (زي عدّادها) قبل ما تختفي.<span class="en tx" dir="ltr">Order matters: a GET miss on a full cache emits, in order: miss, then evict, then insert. The evict is sent before the victim is actually removed, so the viewer can still see the victim's data (such as its counter) before it disappears.</span></div>
+  <p>دي نسخة لايف: كاش سعته 4، كل ضغطة أو تراففيك بيطلع أسطر <code>EVT</code> زي بالظبط ما الفيوير بيشوفها:<span class="en tx" dir="ltr">Here is a live version: a cache of capacity 4. Every click or traffic burst prints EVT lines exactly as the viewer sees them.</span></p>
+  <div class="widget" id="w-evt"></div>
+  <div class="quiz" data-quiz="s11"></div>
+</section>
+
+<!-- 12 -->
+<section class="sec" id="s12">
+  <header><span class="num">12</span><h2>الواجهة النصية جوه الصفحة<span class="en">The TUI in the page</span></h2></header>
+  <p>الواجهة النصية يعني لوحة تحكم مرسومة بحروف في التيرمنال. الملف <code>c/main/src/viewer.c</code> بيرسمها بـ <code>ncurses</code>، وهنا واحدة منقولة حرفيًا لتشتغل في المتصفح. بتشغّل ديمون إل آر يو وتاني إل إف يو، وبتبعتلهم <b>نفس التراففيك بالظبط</b> (عشان المقارنة عادلة)، وبتعرض في كل لوحة السلوتس ونسبة الهِت والإيڤنتس وتفسير لكل طرد.<span class="en tx" dir="ltr">The TUI (Text User Interface) is a control panel drawn with characters in the terminal. c/main/src/viewer.c draws it with ncurses, and here is one ported faithfully to run in the browser. It runs an LRU daemon and an LFU daemon, feeds them exactly the same traffic (so the comparison is fair), and shows in each panel the slots, the hit rate, the events and an explanation for every eviction.</span></p>
+  <p>اضغط جوه الشاشة عشان تاخد فوكس وبعدين زراير الكيبورد تشتغل، أو استخدم الزراير اللي تحتها (حل الموبايل). نصيحة المحترفين: وقّف التراففيك بالمسافة، شغّل <code>s</code> (سلو موشن)، وبعدها اضغط <code>n</code> براحة واتفرج على <code>miss ← evict ← insert</code> خطوة بخطوة. جرّب <code>:</code> وبعدين اكتب <code>get key1</code>.<span class="en tx" dir="ltr">Click inside the screen to give it focus so the keyboard keys work, or use the buttons under it (the mobile fix). Pro tip: stop the traffic with space, turn on s (slow motion), then press n gently and watch miss, evict, insert step by step. Try : and then type get key1.</span></p>
+  <div class="widget" id="w-tui"></div>
+  <div class="tbl"><table>
+    <thead><tr><th>الزرار<span class="en tx" dir="ltr">Key</span></th><th>بيعمل إيه<span class="en tx" dir="ltr">What it does</span></th></tr></thead>
+    <tbody>
+      <tr><td class="m"><code>space</code></td><td>تشغيل وإيقاف التراففيك.<span class="en tx" dir="ltr">Run or stop the traffic.</span></td></tr>
+      <tr><td class="m"><code>n</code></td><td>طلب واحد بس (خطوة).<span class="en tx" dir="ltr">One request only (a step).</span></td></tr>
+      <tr><td class="m"><code>s</code></td><td>سلو موشن: إيڤنت واحد كل خطوة.<span class="en tx" dir="ltr">Slow motion: one event per step.</span></td></tr>
+      <tr><td class="m"><code>+ / -</code></td><td>سرعة التراففيك (أو سرعة السلو موشن).<span class="en tx" dir="ltr">Traffic speed (or slow-motion speed).</span></td></tr>
+      <tr><td class="m"><code>1 2 3 4</code></td><td>النمط: <code>uniform</code> و<code>zipf</code> و<code>scan</code> و<code>shift</code>.<span class="en tx" dir="ltr">The pattern: uniform, zipf, scan, shift.</span></td></tr>
+      <tr><td class="m"><code>[ / ]</code></td><td>عدد المفاتيح أقل أو أكتر.<span class="en tx" dir="ltr">Fewer or more keys.</span></td></tr>
+      <tr><td class="m"><code>r</code></td><td>ريسيت.<span class="en tx" dir="ltr">Reset.</span></td></tr>
+      <tr><td class="m"><code>t</code></td><td>الأوامر اللي تكتبها رايحة لمين: الاتنين أو إل آر يو أو إل إف يو.<span class="en tx" dir="ltr">Who the commands you type go to: both, LRU, or LFU.</span></td></tr>
+      <tr><td class="m"><code>:</code> أو <code>/</code></td><td>سطر أوامر: <code>get K</code> و<code>set K V</code> و<code>del K</code> و<code>stats</code> و<code>pattern P</code> و<code>rate N</code> و<code>keys N</code>.<span class="en tx" dir="ltr">Command line: get K, set K V, del K, stats, pattern P, rate N, keys N.</span></td></tr>
+      <tr><td class="m"><code>h</code></td><td>المساعدة.<span class="en tx" dir="ltr">Help.</span></td></tr>
+    </tbody></table></div>
+  <div class="quiz" data-quiz="s12"></div>
+</section>
+
+<!-- 13 -->
+<section class="sec" id="s13">
+  <header><span class="num">13</span><h2>نقرا الكود سوا<span class="en">Reading the code</span></h2></header>
+  <p>كفاية كلام، تعالى نبص على الكود الحقيقي. الأربع مقاطع دي منقولة من المشروع (<code>c/main/study/lru_lfu.c</code> و<code>c/main/src/viewer.c</code> و<code>c/main/src/server.c</code>). مقطع <code>apply_event</code> مختصر (حذفنا فروع <code>insert</code> و<code>update</code> و<code>delete</code> لأنها بنفس الشكل). اضغط على الدايرة الصفرا (أو على الشرح) عشان تربط السطر بالكلام.<span class="en tx" dir="ltr">Enough talk, let us look at the real code. These four excerpts are taken from the project (c/main/study/lru_lfu.c, c/main/src/viewer.c and c/main/src/server.c). The apply_event excerpt is shortened (we dropped the insert, update and delete branches because they have the same shape). Click the yellow circle (or the explanation) to link the line to the text.</span></p>
+  <div class="widget" id="w-code"></div>
+  <div class="quiz" data-quiz="s13"></div>
+</section>
+
+<!-- 14 -->
+<section class="sec" id="s14">
+  <header><span class="num">14</span><h2>نبني ونشغّل<span class="en">Build and run</span></h2></header>
+  <p>كل ده كان نظري. دلوقتي عاوزينه يشتغل على جهازك. تلات دقايق وتبقى معاك كل حاجة. (مفيش حاجة هنا بتتنفذ من الصفحة، بس بتنسخ الأمر وتلصقه في التيرمنال).<span class="en tx" dir="ltr">All of that was theory. Now we want it running on your machine. Three minutes and you have everything. (Nothing here runs from the page; you just copy the command and paste it into the terminal.)</span></p>
+  <div class="widget" id="w-build"></div>
+  <div class="tldr"><b class="lbl">إيه اللي اتبنى؟</b>أربع برامج في <code>bin/</code>: <code>cached</code> (الديمون)، <code>cachectl</code> (عميل بسطر أوامر)، <code>loadgen</code> (بيولّد تراففيك متكرر)، <code>viewer</code> (الداشبورد). والأمر <code>make test</code> بيشغّل اختبارات الوحدات مع <code>AddressSanitizer</code> اللي بيمسك أخطاء الذاكرة (<code>buffer overflow</code> و<code>use-after-free</code>) وقت التشغيل.<span class="en tx" dir="ltr">What got built? Four programs in bin/: cached (the daemon), cachectl (a command-line client), loadgen (generates repeated traffic) and viewer (the dashboard). And make test runs the unit tests with AddressSanitizer, which catches memory errors (buffer overflow, use-after-free) at run time.</span></div>
+  <div class="quiz" data-quiz="s14"></div>
+</section>
+
+<!-- 15 -->
+<section class="sec" id="s15">
+  <header><span class="num">15</span><h2>امتحن نفسك<span class="en">Test yourself</span></h2></header>
+  <p>الامتحان النهائي. 8 أسئلة على الكورس كله. من غير غش، لأن مفيش حد بيتصحح له غير نفسه.<span class="en tx" dir="ltr">The final exam: 8 questions on the whole course. No cheating, because nobody gets graded here except yourself.</span></p>
+  <div class="quiz" id="final-quiz" data-quiz="final"></div>
+</section>
+
+</main>
+</div>
+<footer>الصفحة دي مبنية من الملف <code>docs/src/zaker-yasta.src.html</code>. اللي شغال فيها هو الإنجن نفسه المتنقل من كود لغة سي (الملفات <code>docs/src/engine.js</code> و <code>docs/src/viewer.js</code>). لو لقيت اختلاف بين الصفحة والكود الحقيقي، الكود الحقيقي هو اللي صح.<span class="en tx" dir="ltr">This page is built from docs/src/zaker-yasta.src.html. What runs in it is the Engine itself, ported from the C code (docs/src/engine.js and docs/src/viewer.js). If you find a difference between the page and the real code, the real code is right.</span></footer>
+
+<script>
+/* engine.js - the shared core of the docs pages (plain ES5, no dependencies).
+ *
+ * A faithful JavaScript port of the C project:
+ *   createCache     <- c/main/study/lru_lfu.c   (buckets, touch(), victim = lowest.oldest)
+ *   createDaemon    <- c/main/src/protocol.c + c/main/src/server.c + c/main/src/backend.c
+ *   createWorkload  <- c/main/src/workload.c    (same numbers as `make demo`)
+ *   runBenchmark    <- runs both policies over the same traffic
+ *
+ * `Engine` is a global; viewer.js adds Engine.createViewer to it.
+ * In node the object is exported on the last line (used by tests/engine.test.js).
+ */
+var Engine = (function () {
+  "use strict";
+
+  var MAX_KEY_LEN = 64;                 /* c/main/src/protocol.h */
+  var MAX_VALUE_LEN = 1024;
+  var PARSE_BUF = MAX_KEY_LEN + MAX_VALUE_LEN + 64;   /* protocol.c: char buf[...] */
+  var BACKEND_LATENCY_MS = 50;          /* c/main/src/backend.h */
+
+  /* ------------------------------------------------------------ 1. cache */
+
+  /* djb2 string hash, exactly slot_of() in c/main/study/lru_lfu.c.
+   * size_t is 64 bit in C, so the product is kept modulo 2^64 with BigInt. */
+  function djb2(key, nslots) {
+    var h = 5381n;
+    var MASK = 0xFFFFFFFFFFFFFFFFn;
+    for (var i = 0; i < key.length; i++) {
+      h = (h * 33n + BigInt(key.charCodeAt(i) & 0xFF)) & MASK;
+    }
+    return Number(h % BigInt(nslots));
+  }
+
+  /* createCache(policy 'lru'|'lfu', capacity). Mirrors Cache in lru_lfu.c;
+   * the Map plays the role of the hash table (the page shows djb2 separately). */
+  function createCache(policy, capacity) {
+    if (policy !== "lru" && policy !== "lfu") throw new Error("unknown policy " + policy);
+    if (!(capacity >= 1)) throw new Error("capacity must be >= 1");
+
+    var c = {
+      policy: policy, capacity: capacity, size: 0,
+      nslots: capacity * 2,            /* fixed: 2 x capacity, as in the C code */
+      lowest: null,                    /* bucket with the smallest freq */
+      hits: 0, misses: 0, evictions: 0
+    };
+    var map = new Map();               /* key -> Entry */
+    var listeners = [];
+
+    function emit(type, key) {
+      for (var i = 0; i < listeners.length; i++) listeners[i](type, key);
+    }
+
+    /* ---- buckets (section 2 of lru_lfu.c) ---- */
+
+    /* Put e at the front (newest end) of bucket b. */
+    function bucketPush(b, e) {
+      e.bucket = b;
+      e.newer = null;
+      e.older = b.newest;
+      if (b.newest) b.newest.newer = e; else b.oldest = e;
+      b.newest = e;
+    }
+
+    /* Take e out of its bucket. */
+    function entryUnlink(e) {
+      var b = e.bucket;
+      if (e.newer) e.newer.older = e.older; else b.newest = e.older;
+      if (e.older) e.older.newer = e.newer; else b.oldest = e.newer;
+    }
+
+    /* Remove a bucket that has become empty. */
+    function bucketDropIfEmpty(b) {
+      if (b.newest) return;
+      if (b.lower) b.lower.higher = b.higher; else c.lowest = b.higher;
+      if (b.higher) b.higher.lower = b.lower;
+    }
+
+    /* The bucket for `freq` right after `after` (null = bottom); created if missing. */
+    function bucketAfter(after, freq) {
+      var next = after ? after.higher : c.lowest;
+      if (next && next.freq === freq) return next;
+      var b = { freq: freq, newest: null, oldest: null, lower: after, higher: next };
+      if (next) next.lower = b;
+      if (after) after.higher = b; else c.lowest = b;
+      return b;
+    }
+
+    /* An entry was just used. THIS is where LRU and LFU differ. */
+    function touch(e) {
+      var old = e.bucket;
+      var dest = old;                                   /* LRU: same bucket ... */
+      if (c.policy === "lfu") dest = bucketAfter(old, old.freq + 1);   /* LFU: next one up */
+      entryUnlink(e);
+      bucketPush(dest, e);                              /* ... at the newest end */
+      if (dest !== old) bucketDropIfEmpty(old);
+    }
+
+    /* Remove e from the table, its bucket and the cache. */
+    function destroyEntry(e) {
+      var b = e.bucket;
+      entryUnlink(e);
+      bucketDropIfEmpty(b);
+      map.delete(e.key);
+      c.size--;
+    }
+
+    /* ---- the cache API (section 4) ---- */
+
+    /* Key that would be evicted next, or null. */
+    c.victim = function () { return c.lowest ? c.lowest.oldest.key : null; };
+
+    /* Read a key. A hit counts as a use. */
+    c.get = function (key) {
+      var e = map.get(key);
+      if (!e) {
+        c.misses++;
+        emit("miss", key);
+        return { hit: false, value: null };
+      }
+      c.hits++;
+      touch(e);
+      emit("hit", key);
+      return { hit: true, value: e.value };
+    };
+
+    /* Store a key: 'insert' (may evict first) or 'update' (never evicts). */
+    c.set = function (key, value) {
+      var e = map.get(key);
+      if (e) {
+        e.value = value;
+        touch(e);
+        emit("update", key);
+        return "update";
+      }
+      if (c.size === c.capacity) {                      /* full: evict the victim */
+        var v = c.lowest.oldest;
+        emit("evict", v.key);                           /* announced BEFORE removal (cache.c) */
+        destroyEntry(v);
+        c.evictions++;
+      }
+      var first = bucketAfter(null, 1);                 /* a new key has been used once */
+      e = { key: key, value: value, bucket: null, newer: null, older: null };
+      bucketPush(first, e);
+      map.set(key, e);
+      c.size++;
+      emit("insert", key);
+      return "insert";
+    };
+
+    /* Remove a key. true if it was there. */
+    c.del = function (key) {
+      var e = map.get(key);
+      if (!e) return false;
+      destroyEntry(e);
+      emit("delete", key);
+      return true;
+    };
+
+    /* All keys, next victim first. freq is 0 under LRU (same as DUMP). */
+    c.dump = function () {
+      var out = [];
+      for (var b = c.lowest; b; b = b.higher)
+        for (var e = b.oldest; e; e = e.newer)
+          out.push({ key: e.key, freq: c.policy === "lfu" ? b.freq : 0 });
+      return out;
+    };
+
+    /* The bucket list, lowest freq first, keys oldest..newest. */
+    c.buckets = function () {
+      var out = [];
+      for (var b = c.lowest; b; b = b.higher) {
+        var keys = [];
+        for (var e = b.oldest; e; e = e.newer) keys.push(e.key);
+        out.push({ freq: b.freq, keys: keys });
+      }
+      return out;
+    };
+
+    c.stats = function () {
+      return {
+        hits: c.hits, misses: c.misses, evictions: c.evictions,
+        size: c.size, capacity: c.capacity, policy: c.policy,
+        saved_ms: c.hits * BACKEND_LATENCY_MS
+      };
+    };
+
+    /* Register a listener fn(type, key); types: hit miss insert update evict delete. */
+    c.onEvent = function (fn) { listeners.push(fn); };
+
+    /* Forget everything (entries, buckets, counters). Listeners are kept. */
+    c.clear = function () {
+      map.clear();
+      c.lowest = null;
+      c.size = c.hits = c.misses = c.evictions = 0;
+    };
+
+    return c;
+  }
+
+  /* ------------------------------------------------------------ 2. daemon */
+
+  var ERR_NO_ARGS = "this command takes no arguments";
+
+  function isSpace(ch) { return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\v" || ch === "\f"; }
+
+  /* protocol_parse() from c/main/src/protocol.c. Returns {type, key, value} or {type:'BAD', error}. */
+  function parseLine(line) {
+    var len = line.length;
+    while (len > 0 && isSpace(line.charAt(len - 1))) len--;     /* trailing whitespace */
+    var p = 0;
+    while (p < len && (line.charAt(p) === " " || line.charAt(p) === "\t")) p++;
+    if (p >= len) return { type: "BAD", error: "empty command" };
+    if (len - p >= PARSE_BUF) return { type: "BAD", error: "line too long" };
+
+    var buf = line.substring(p, len);
+    var m = /^[^ \t]*/.exec(buf);
+    var verb = m[0].toUpperCase();
+    var rest = buf.substring(m[0].length).replace(/^[ \t]+/, "");
+
+    if (verb === "STATS" || verb === "DUMP" || verb === "SUBSCRIBE" || verb === "QUIT") {
+      if (rest) return { type: "BAD", error: ERR_NO_ARGS };
+      return { type: verb };
+    }
+    if (verb !== "GET" && verb !== "SET" && verb !== "DEL") return { type: "BAD", error: "unknown command" };
+    if (!rest) return { type: "BAD", error: "missing key" };
+
+    var key = /^[^ \t]*/.exec(rest)[0];
+    if (key.length > MAX_KEY_LEN) return { type: "BAD", error: "key too long (max 64)" };
+    var value = rest.substring(key.length).replace(/^[ \t]+/, "");
+    if (verb === "SET") {
+      if (!value) return { type: "BAD", error: "missing value" };
+      if (value.length > MAX_VALUE_LEN) return { type: "BAD", error: "value too long (max 1024)" };
+    } else if (value) {
+      return { type: "BAD", error: "too many arguments" };
+    }
+    return { type: verb, key: key, value: value };
+  }
+
+  /* createDaemon(policy, cap) -> {handle(line) -> reply, subscribe(fn(evtLine)), cache}.
+   * handle() is handle_line() of c/main/src/server.c; the backend is "value-of-<key>". */
+  function createDaemon(policy, cap) {
+    var cache = createCache(policy, cap);
+    var subs = [];
+
+    cache.onEvent(function (type, key) {
+      var line = "EVT " + type + " " + key;
+      for (var i = 0; i < subs.length; i++) subs[i](line);
+    });
+
+    function handle(line) {
+      var cmd = parseLine(String(line));
+      switch (cmd.type) {
+        case "GET":
+          var r = cache.get(cmd.key);
+          if (r.hit) return "HIT " + r.value;
+          var fetched = "value-of-" + cmd.key;           /* read-through: backend_fetch */
+          cache.set(cmd.key, fetched);
+          return "MISS " + fetched;
+        case "SET":
+          cache.set(cmd.key, cmd.value);
+          return "OK";
+        case "DEL":
+          return cache.del(cmd.key) ? "OK" : "NOTFOUND";
+        case "STATS":
+          var s = cache.stats();
+          return "hits=" + s.hits + " misses=" + s.misses + " evictions=" + s.evictions +
+                 " size=" + s.size + "/" + s.capacity + " policy=" + s.policy +
+                 " saved_ms=" + s.saved_ms;
+        case "DUMP":
+          return cache.dump().map(function (d) { return d.key + ":" + d.freq; }).join(" ");
+        case "SUBSCRIBE":
+        case "QUIT":
+          return "OK";
+        default:
+          return "ERR " + cmd.error;
+      }
+    }
+
+    return {
+      handle: handle,
+      subscribe: function (fn) { subs.push(fn); },
+      cache: cache
+    };
+  }
+
+  /* ------------------------------------------------------------ workload */
+
+  var MASK64 = 0xFFFFFFFFFFFFFFFFn;
+  var PATTERNS = ["uniform", "zipf", "scan", "shift"];
+
+  /* createWorkload(pattern, keys, seed=42, shiftEvery=300) -> {next() -> key number}.
+   * Bit-for-bit c/main/src/workload.c: xorshift64 and a zipf table with weight 1/(i+1). */
+  function createWorkload(pattern, keys, seed, shiftEvery) {
+    if (PATTERNS.indexOf(pattern) < 0) throw new Error("unknown pattern " + pattern);
+    if (!(keys >= 1)) throw new Error("keys must be >= 1");
+    if (seed === undefined || seed === null) seed = 42;
+    if (shiftEvery === undefined || shiftEvery === null) shiftEvery = 300;
+    if (shiftEvery < 1) shiftEvery = 1;
+
+    var rng = BigInt(seed);
+    if (rng === 0n) rng = 1n;                              /* xorshift must not start at 0 */
+    var made = 0;
+    var bigKeys = BigInt(keys);
+
+    var cumulative = [];                                   /* zipf running totals */
+    var total = 0;
+    for (var i = 0; i < keys; i++) { total += 1.0 / (i + 1); cumulative.push(total); }
+
+    function rngNext() {
+      var x = rng;
+      x ^= (x << 13n) & MASK64;
+      x ^= x >> 7n;
+      x ^= (x << 17n) & MASK64;
+      rng = x;
+      return x;
+    }
+
+    function zipfPick() {
+      var target = (Number(rngNext() >> 11n) / 9007199254740992) * cumulative[keys - 1];
+      var lo = 0, hi = keys - 1;
+      while (lo < hi) {                                    /* first index whose total >= target */
+        var mid = Math.floor((lo + hi) / 2);
+        if (cumulative[mid] >= target) hi = mid; else lo = mid + 1;
+      }
+      return lo;
+    }
+
+    return {
+      pattern: pattern,
+      next: function () {
+        var n = made++;
+        switch (pattern) {
+          case "uniform": return Number(rngNext() % bigKeys);
+          case "scan": return n % keys;
+          case "shift":
+            var key = zipfPick();
+            if (Math.floor(n / shiftEvery) % 2 === 1) key = (key + Math.floor(keys / 2)) % keys;
+            return key;
+          default: return zipfPick();
+        }
+      }
+    };
+  }
+
+  /* ------------------------------------------------------------ benchmark */
+
+  /* runBenchmark({pattern, keys, capacity, requests, seed}) ->
+   *   {lru: stats, lfu: stats, series: {lru: [], lfu: []}}
+   * Same traffic for both policies; series = hit rate (0..1) per window of 50 requests. */
+  function runBenchmark(o) {
+    var window = 50;
+    var result = { series: {} };
+    ["lru", "lfu"].forEach(function (policy) {
+      var daemon = createDaemon(policy, o.capacity);
+      var w = createWorkload(o.pattern, o.keys, o.seed === undefined ? 42 : o.seed);
+      var series = [], winHits = 0;
+      for (var i = 1; i <= o.requests; i++) {
+        var reply = daemon.handle("GET key" + w.next());
+        if (reply.charAt(0) === "H") winHits++;
+        if (i % window === 0) { series.push(winHits / window); winHits = 0; }
+      }
+      result[policy] = daemon.cache.stats();
+      result.series[policy] = series;
+    });
+    return result;
+  }
+
+  return {
+    createCache: createCache,
+    djb2: djb2,
+    createDaemon: createDaemon,
+    createWorkload: createWorkload,
+    runBenchmark: runBenchmark,
+    MAX_KEY_LEN: MAX_KEY_LEN,
+    MAX_VALUE_LEN: MAX_VALUE_LEN,
+    BACKEND_LATENCY_MS: BACKEND_LATENCY_MS,
+    PATTERNS: PATTERNS
+  };
+})();
+
+if (typeof module !== "undefined") module.exports = Engine;
+
+/* viewer.js - a browser TUI emulator: a port of c/main/src/viewer.c (ncurses dashboard).
+ *
+ * Adds to the global `Engine` (engine.js must be loaded first):
+ *   Engine.createViewer(preEl, opts)  -> viewer API
+ *   Engine.viewerCSS                  -> CSS string for the <pre> and its spans
+ *
+ * How it maps to viewer.c:
+ *   - The two daemons are in-process Engine.createDaemon() objects. The C viewer
+ *     talks to them over sockets (STATS, DUMP, GET, "EVT ..." lines); here we call
+ *     daemon.handle(line), daemon.cache.stats()/dump() and daemon.subscribe().
+ *   - Drawing builds a rows x cols grid of {char, attr} cells (like curses) and
+ *     writes it into the <pre> as runs of <span class="a-hit bold">...</span>.
+ *   - Function names follow viewer.c in camelCase (applyEvent, drawPanel, ...).
+ *
+ * opts (all optional):
+ *   capacity 16, pattern "zipf", keys 60, rate 10 (req/s), slowMs 800, slow false,
+ *   running true, seed 42, onSample(lruRate, lfuRate)  (hit rate in percent, called
+ *   whenever a new trend sample was taken).
+ *
+ * API: { daemons:[lruDaemon, lfuDaemon], key(ch), command(line), setOpts({...}),
+ *        start(), stop(), destroy(), buttons() }.
+ *   key(ch): "a" ... or "Enter" | "Escape" | "Backspace"; returns true if consumed.
+ *   start()/stop(): traffic on/off (same as the space key). The 100 ms redraw loop
+ *   runs from creation until destroy().
+ */
+(function () {
+  "use strict";
+
+  var E = (typeof Engine !== "undefined") ? Engine :
+          (typeof require === "function" ? require("./engine.js") : null);
+  if (!E) throw new Error("viewer.js needs engine.js loaded first");
+
+  /* ---- constants (viewer.c top) ---- */
+  var ROWS = 30, MIN_COLS = 38, MAX_COLS = 120, SINGLE_BELOW = 76;
+  var MAX_SLOTS = 128, LOG_LINES = 64, HISTORY = 80, KEY_MAX_SHOWN = 12;
+  var FLOW_LINES = 3, QUEUE_LEN = 64, REFRESH_MS = 100, BOTTOM_ROWS = 4;
+  var BACKEND_MS = E.BACKEND_LATENCY_MS || 50;
+  var HELP_PAGES = 2;
+
+  var RATES = [0.5, 1, 2, 5, 10, 20, 50, 100, 200];
+  var SLOW_STEPS = [200, 400, 800, 1200, 2000];
+  var KEY_COUNTS = [10, 20, 30, 40, 60, 100, 200, 500];
+  var PATTERNS = ["uniform", "zipf", "scan", "shift"];
+
+  /* colour pairs; attr = colour | bold | reverse */
+  var C_HIT = 1, C_MISS = 2, C_INSERT = 3, C_EVICT = 4, C_DELETE = 5, C_UPDATE = 6, C_DIM = 7;
+  var A_BOLD = 8, A_REV = 16;
+  var CLS = ["", "a-hit", "a-miss", "a-insert", "a-evict", "a-delete", "a-update", "a-dim"];
+
+  var BLURB = [
+    "uniform: every key equally likely - no hot keys, so no policy has an edge",
+    "zipf: a few HOT keys get most requests - LFU should win",
+    "scan: key0, key1, key2 ... in order, then again - if keys > slots, both keep missing",
+    "shift: like zipf, but the hot keys MOVE every 300 requests - LFU is slow to adapt"
+  ];
+
+  var HELP = [
+    [" WHAT YOU ARE LOOKING AT",
+     "",
+     " Each panel is one cache daemon. The viewer sends both the SAME requests,",
+     " so any difference between them comes from the eviction policy alone.",
+     "",
+     " A cache holds only a few items. When it is FULL and a new item arrives it",
+     " must EVICT (throw out) one old item. The policy decides which one:",
+     "   LRU  least recently used  - the key nobody touched for the longest time",
+     "   LFU  least frequently used - the key with the fewest uses (shown as xN);",
+     "                                on a tie, the one used longest ago goes",
+     "",
+     " HOW TO READ A PANEL",
+     "   SLOTS         one box per slot. RED = evicted next. Left to right runs",
+     "                 from 'out first' to 'safest'. Flash: green hit, cyan insert.",
+     "   NEXT VICTIM   which key goes next, and why",
+     "   LAST REQUEST  the newest request step by step: hit or miss, what was",
+     "                 evicted and why, what was stored",
+     "   EVENT LOG     everything the daemon reports, newest at the bottom",
+     "   hit rate      hits / (hits + misses). trend: _ low  ...  # high",
+     "   saved         every hit skips a (pretend) 50 ms backend trip"],
+    [" CONTROLS",
+     "",
+     " TRAFFIC  (the viewer makes the requests)",
+     "   space / p   start or stop traffic",
+     "   n           send ONE request (best used while stopped)",
+     "   s           SLOW MOTION: one request at a time; each event (miss, evict,",
+     "               insert) gets its own step, so you can follow it. + / - change",
+     "               the step time while it is on",
+     "   + / -       faster / slower: 0.5 to 200 requests per second",
+     "   1 2 3 4     pattern: uniform, zipf, scan, shift",
+     "   [  ]        fewer / more distinct keys (10 to 500)",
+     "   r           reset: empty the caches, zero the counters, restart traffic",
+     "",
+     " BY HAND",
+     "   :           type a command   get K | set K V | del K | stats",
+     "                                pattern P | rate N | keys N",
+     "   t           who gets your commands: both / left / right",
+     "   v           (narrow screens) switch between the LRU and LFU panel",
+     "",
+     "   h  this help        q  stop traffic",
+     "",
+     " Tip: stop traffic, press s, then n again and again to watch single requests."]
+  ];
+
+  /* ---- small helpers (printf-style formatting) ---- */
+  function padR(s, w) { s = String(s); while (s.length < w) s += " "; return s; }
+  function padL(s, w) { s = String(s); while (s.length < w) s = " " + s; return s; }
+  function rep(ch, n) { var s = ""; for (var i = 0; i < n; i++) s += ch; return s; }
+  function g4(n) { return String(parseFloat(Number(n).toPrecision(4))); }   /* %.4g */
+  function f1(n) { return n.toFixed(1); }
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+  function nowMs() { return Date.now(); }
+
+  /* Move through a sorted table: dir > 0 = next bigger value, dir < 0 = next smaller. */
+  function stepIn(table, cur, dir) {
+    var i;
+    if (dir > 0) {
+      for (i = 0; i < table.length; i++) if (table[i] > cur) return table[i];
+      return table[table.length - 1];
+    }
+    for (i = table.length - 1; i >= 0; i--) if (table[i] < cur) return table[i];
+    return table[0];
+  }
+
+  /* Break a help line at spaces so it fits `width` (continuation keeps the indent). */
+  function wrapLine(s, width) {
+    var out = [], indent = Math.min(/^ */.exec(s)[0].length + 2, 6);
+    while (s.length > width) {
+      var cut = s.lastIndexOf(" ", width);
+      if (cut <= indent) cut = width;
+      out.push(s.substring(0, cut));
+      s = rep(" ", indent) + s.substring(cut).replace(/^ +/, "");
+    }
+    out.push(s);
+    return out;
+  }
+
+  /* ------------------------------------------------------------------ */
+  function createViewer(preEl, opts) {
+    opts = opts || {};
+    var viewer = { daemons: [] };
+    var destroyed = false;
+
+    /* ---- App state (struct App) ---- */
+    var capacity = opts.capacity >= 1 ? Math.floor(opts.capacity) : 16;
+    var seed = (opts.seed === undefined || opts.seed === null) ? 42 : opts.seed;
+    var a = {
+      pattern: PATTERNS.indexOf(opts.pattern) >= 0 ? opts.pattern : "zipf",
+      keys: opts.keys >= 1 ? Math.floor(opts.keys) : 60,
+      rate: opts.rate > 0 ? opts.rate : 10,
+      credit: 0, sent: 0,
+      running: opts.running !== false,
+      slow: !!opts.slow,
+      slowMs: opts.slowMs > 0 ? opts.slowMs : 800,
+      slowDue: 0,
+      target: 0,                       /* manual commands go to: 0 both, 1 left, 2 right */
+      helpPage: 0,
+      typing: false, input: "",
+      discarding: false,
+      view: 0,                         /* panel shown when the screen is narrow */
+      message: { text: "", color: C_UPDATE }
+    };
+    var workload = null;
+    var panels = [];
+    var cols = 80, charW = 0, padX = 0, lineH = 0;
+    var lastHtml = null, lastDraw = 0, lastTick = nowMs(), timer = null;
+
+    function msg(color, text) { a.message.text = text; a.message.color = color; }
+
+    /* ---- panels ---- */
+    function newPanel(policy) {
+      var p = {
+        policy: policy, daemon: E.createDaemon(policy, capacity),
+        raw: { hits: 0, misses: 0, evictions: 0, saved_ms: 0 },
+        base: { hits: 0, misses: 0, evictions: 0, saved_ms: 0 },
+        size: 0, capacity: capacity,
+        slots: [], keyW: 4, countDigits: 1,
+        log: [], flow: [], pending: 0, queue: [],
+        hlKey: "", hlColor: 0, hlAt: 0,
+        history: [], prevHits: 0, prevMisses: 0, sampled: false
+      };
+      p.daemon.subscribe(function (line) {            /* "EVT type key" */
+        var m = line.split(" ");
+        if (m[0] === "EVT" && m.length >= 3) deliver(p, m[1], m.slice(2).join(" "));
+      });
+      return p;
+    }
+    function isLfu(p) { return p.policy === "lfu"; }
+    function label(p) { return isLfu(p) ? "LFU" : "LRU"; }
+
+    function buildPanels() {
+      panels = [newPanel("lru"), newPanel("lfu")];
+      viewer.daemons.length = 0;
+      viewer.daemons.push(panels[0].daemon, panels[1].daemon);
+    }
+
+    function panelClearView(p) {
+      p.log = []; p.flow = []; p.pending = 0; p.queue = []; p.history = [];
+      p.hlKey = ""; p.keyW = 4; p.countDigits = 1;
+    }
+
+    /* ---- the story (log_add / flow_add / flow_start / highlight) ---- */
+    function logAdd(p, color, text) { p.log.push({ text: text, color: color }); if (p.log.length > LOG_LINES) p.log.shift(); }
+    function flowAdd(p, color, text) { if (p.flow.length < FLOW_LINES) p.flow.push({ text: text, color: color }); }
+    function flowStart(p, color, text) { p.flow = []; p.pending = 0; flowAdd(p, color, text); }
+    function highlight(p, key, color) { p.hlKey = key; p.hlColor = color; p.hlAt = nowMs(); }
+    function findSlot(p, key) {
+      for (var i = 0; i < p.slots.length; i++) if (p.slots[i].key === key) return p.slots[i];
+      return null;
+    }
+
+    /* Show one event. p.slots still describes the cache from just BEFORE the event. */
+    function applyEvent(p, type, key) {
+      var slot = findSlot(p, key), lfu = isLfu(p);
+      if (type === "hit") {
+        logAdd(p, C_HIT, "HIT     " + key);
+        flowStart(p, C_HIT, "GET " + key + ": HIT - found in the cache, no backend trip");
+        if (lfu && slot) flowAdd(p, C_HIT, "its use count goes x" + slot.freq + " -> x" + (slot.freq + 1));
+        else if (!lfu) flowAdd(p, C_HIT, "it moves to the safe end (just used)");
+        highlight(p, key, C_HIT);
+      } else if (type === "miss") {
+        logAdd(p, C_MISS, "MISS    " + key);
+        flowStart(p, C_MISS, "GET " + key + ": MISS - not cached, asking the backend (+" + BACKEND_MS + " ms)");
+        p.pending = 1;
+      } else if (type === "evict") {
+        logAdd(p, C_EVICT, "EVICT   " + key);
+        if (!p.pending) flowStart(p, C_EVICT, "SET: the cache is full");
+        if (lfu) flowAdd(p, C_EVICT, "full -> evict " + key + ": fewest uses (x" + (slot ? slot.freq : 0) + ")");
+        else flowAdd(p, C_EVICT, "full -> evict " + key + ": least recently used");
+        highlight(p, key, C_EVICT);
+        p.pending = 2;
+      } else if (type === "insert") {
+        logAdd(p, C_INSERT, "INSERT  " + key);
+        if (!p.pending) flowStart(p, C_INSERT, "SET " + key + ": a new key");
+        flowAdd(p, C_INSERT, "stored " + key + " in the " + (p.pending === 2 ? "freed" : "empty") + " slot");
+        highlight(p, key, C_INSERT);
+        p.pending = 0;
+      } else if (type === "update") {
+        logAdd(p, C_UPDATE, "UPDATE  " + key);
+        flowStart(p, C_UPDATE, "SET " + key + ": the key exists, its value is replaced");
+        if (lfu && slot) flowAdd(p, C_UPDATE, "counts as a use: x" + slot.freq + " -> x" + (slot.freq + 1));
+        else if (!lfu) flowAdd(p, C_UPDATE, "it moves to the safe end (just used)");
+        highlight(p, key, C_UPDATE);
+      } else if (type === "delete") {
+        logAdd(p, C_DELETE, "DELETE  " + key);
+        flowStart(p, C_DELETE, "DEL " + key + ": removed on request, its slot is free");
+      }
+    }
+
+    /* Normally show the event now. In slow motion, queue it (cap 64, drop oldest). */
+    function deliver(p, type, key) {
+      if (a.discarding) return;
+      if (!a.slow) { applyEvent(p, type, key); return; }
+      if (p.queue.length >= QUEUE_LEN) p.queue.shift();
+      p.queue.push({ type: type, key: key });
+    }
+
+    /* ---- STATS / DUMP polling ---- */
+    function shown(p) {
+      var c = { hits: p.raw.hits, misses: p.raw.misses, evictions: p.raw.evictions, saved_ms: p.raw.saved_ms };
+      if (c.hits >= p.base.hits && c.misses >= p.base.misses &&
+          c.evictions >= p.base.evictions && c.saved_ms >= p.base.saved_ms) {
+        c.hits -= p.base.hits; c.misses -= p.base.misses;
+        c.evictions -= p.base.evictions; c.saved_ms -= p.base.saved_ms;
+      }
+      return c;
+    }
+    function pct(p) {
+      var c = shown(p), t = c.hits + c.misses;
+      return t ? 100 * c.hits / t : 0;
+    }
+
+    function parseDump(p, dump) {
+      p.slots = [];
+      for (var i = 0; i < dump.length && p.slots.length < MAX_SLOTS; i++) {
+        var s = { key: dump[i].key, freq: dump[i].freq };
+        p.slots.push(s);
+        var len = Math.min(s.key.length, KEY_MAX_SHOWN);
+        if (len > p.keyW) p.keyW = len;
+        var digits = String(s.freq).length;
+        if (digits > p.countDigits) p.countDigits = digits;
+      }
+    }
+
+    function recordHitRate(p) {
+      var dh = p.raw.hits - p.prevHits, dm = p.raw.misses - p.prevMisses;
+      if (p.raw.hits < p.prevHits || p.raw.misses < p.prevMisses) {
+        p.prevHits = p.raw.hits; p.prevMisses = p.raw.misses;
+        return;
+      }
+      if (dh + dm === 0) return;                      /* no traffic: no new sample */
+      p.prevHits = p.raw.hits; p.prevMisses = p.raw.misses;
+      if (p.history.length === HISTORY) p.history.shift();
+      p.history.push(dh / (dh + dm));
+      p.sampled = true;
+    }
+
+    function refreshPanel(p) {
+      var st = p.daemon.cache.stats();
+      p.raw = { hits: st.hits, misses: st.misses, evictions: st.evictions, saved_ms: st.saved_ms };
+      p.size = st.size; p.capacity = st.capacity;
+      parseDump(p, p.daemon.cache.dump());
+      recordHitRate(p);
+    }
+
+    /* Refresh every panel that is not in the middle of a slow-motion replay. */
+    function refreshAll() {
+      var any = false;
+      for (var i = 0; i < panels.length; i++) {
+        if (panels[i].queue.length === 0) refreshPanel(panels[i]);
+        if (panels[i].sampled) { any = true; panels[i].sampled = false; }
+      }
+      if (any && typeof opts.onSample === "function") {
+        try { opts.onSample(pct(panels[0]), pct(panels[1])); } catch (e) { /* page callback must not stop the viewer */ }
+      }
+    }
+
+    /* ---- requests ---- */
+    function restartWorkload() {
+      workload = E.createWorkload(a.pattern, a.keys, seed, 300);   /* hot keys move every 300 */
+      a.credit = 0;
+    }
+
+    /* Send ONE generated GET to every daemon: identical traffic. */
+    function sendRequest() {
+      var line = "GET key" + workload.next();
+      for (var i = 0; i < panels.length; i++) panels[i].daemon.handle(line);
+      a.sent++;
+    }
+
+    function allQueuesEmpty() {
+      for (var i = 0; i < panels.length; i++) if (panels[i].queue.length > 0) return false;
+      return true;
+    }
+
+    function trafficTick(dt) {
+      if (!a.running || a.slow) return;
+      a.credit += a.rate * dt;
+      for (var burst = 0; a.credit >= 1.0 && burst < 50; burst++) { sendRequest(); a.credit -= 1.0; }
+      if (a.credit > 5.0) a.credit = 5.0;
+    }
+
+    /* Slow motion: one queued event per panel per step; slots refresh only when the
+     * queue is empty; nothing queued + running -> send the next request. */
+    function slowMotionStep() {
+      if (!a.slow || nowMs() < a.slowDue) return;
+      var showed = false;
+      for (var i = 0; i < panels.length; i++) {
+        var p = panels[i];
+        if (p.queue.length === 0) continue;
+        var e = p.queue.shift();
+        applyEvent(p, e.type, e.key);
+        if (p.queue.length === 0) refreshPanel(p);    /* request finished: show the new slots */
+        showed = true;
+      }
+      if (showed) a.slowDue = nowMs() + a.slowMs;
+      else if (a.running) sendRequest();
+    }
+
+    function stepOnce() {
+      if (a.slow && !allQueuesEmpty()) { a.slowDue = 0; return; }   /* mid-story: show next event now */
+      sendRequest();
+      a.slowDue = 0;
+      refreshAll();
+    }
+
+    /* ---- manual commands ---- */
+    function setPattern(pat) {
+      a.pattern = pat;
+      restartWorkload();
+      msg(C_UPDATE, BLURB[PATTERNS.indexOf(pat)]);
+    }
+    function setKeys(k) {
+      a.keys = k;
+      restartWorkload();
+      msg(C_UPDATE, "traffic now uses " + k + " distinct keys (key0 .. key" + (k - 1) + ")");
+    }
+    function inTarget(i) { return a.target === 0 || a.target === i + 1; }
+
+    function runCommand(line) {
+      var words = line.replace(/^\s+/, "").split(/\s+/);
+      var word = (words[0] || "").substring(0, 15).toLowerCase();
+      var arg = (words[1] || "").substring(0, 63);
+
+      if (word === "pattern") {
+        var pat = arg.toLowerCase();
+        if (PATTERNS.indexOf(pat) >= 0) setPattern(pat);
+        else msg(C_EVICT, "pattern must be uniform, zipf, scan or shift");
+      } else if (word === "rate") {
+        var r = parseFloat(arg) || 0;
+        if (r > 0 && r <= 1000) { a.rate = r; msg(C_UPDATE, "traffic: " + g4(r) + " requests per second"); }
+        else msg(C_EVICT, "rate must be between 0 and 1000 requests per second");
+      } else if (word === "keys") {
+        var k = parseInt(arg, 10) || 0;
+        if (k >= 1 && k <= 10000) setKeys(k);
+        else msg(C_EVICT, "keys must be between 1 and 10000");
+      } else if (word === "get" || word === "set" || word === "del" || word === "stats") {
+        var text = "";
+        for (var i = 0; i < panels.length; i++) {
+          if (!inTarget(i)) continue;
+          text += (text ? "  |  " : "") + label(panels[i]) + ": " + panels[i].daemon.handle(line);
+        }
+        msg(C_HIT, text || "no daemon answered");
+        refreshAll();
+      } else {
+        msg(C_EVICT, "unknown command. Try: get K | set K V | del K | stats | pattern P | rate N | keys N");
+      }
+    }
+
+    /* Empty the caches by deleting every key, then count statistics from zero. */
+    function resetAll() {
+      var i, p;
+      a.discarding = true;
+      for (i = 0; i < panels.length; i++) {
+        p = panels[i];
+        for (var round = 0; round < 8; round++) {
+          var d = p.daemon.cache.dump();
+          if (d.length === 0) break;
+          for (var k = 0; k < d.length; k++) p.daemon.handle("DEL " + d[k].key);
+        }
+      }
+      a.discarding = false;
+      for (i = 0; i < panels.length; i++) {
+        p = panels[i];
+        refreshPanel(p);
+        p.base = { hits: p.raw.hits, misses: p.raw.misses, evictions: p.raw.evictions, saved_ms: p.raw.saved_ms };
+        p.prevHits = p.raw.hits; p.prevMisses = p.raw.misses;
+        p.sampled = false;
+        panelClearView(p);
+        p.slots = [];
+      }
+      a.sent = 0;
+      restartWorkload();
+      msg(C_UPDATE, "reset: caches emptied, counters back to zero, traffic restarted");
+    }
+
+    /* ---- slow motion toggle ---- */
+    function toggleSlow() {
+      a.slow = !a.slow;
+      if (a.slow) {
+        a.slowDue = 0;
+        msg(C_UPDATE, "slow motion ON: one event per step. + / - set the step time, n = one request");
+        return;
+      }
+      for (var i = 0; i < panels.length; i++) {        /* leaving: show everything waiting */
+        var p = panels[i];
+        for (var k = 0; k < p.queue.length; k++) applyEvent(p, p.queue[k].type, p.queue[k].key);
+        p.queue = [];
+      }
+      refreshAll();
+      msg(C_UPDATE, "slow motion OFF");
+    }
+
+    function setRunning(on) {
+      a.running = !!on;
+      msg(C_UPDATE, a.running ? "traffic started" : "traffic stopped - press n to send one request");
+    }
+
+    /* ==================================================================
+     * Drawing: a grid of cells, like curses. attr = colour | A_BOLD | A_REV
+     * ================================================================ */
+    var rows = ROWS, gch = [], gat = [];
+
+    function clearGrid() {
+      gch = []; gat = [];
+      for (var r = 0; r < rows; r++) {
+        var c = [], t = [];
+        for (var x = 0; x < cols; x++) { c.push(" "); t.push(0); }
+        gch.push(c); gat.push(t);
+      }
+    }
+
+    /* Print text at (y, x), cut off so it never runs past `width` columns. */
+    function put(y, x, width, attr, text) {
+      if (width <= 0 || y < 0 || y >= rows) return;
+      text = String(text);
+      if (text.length > width) text = text.substring(0, width);
+      for (var i = 0; i < text.length; i++) {
+        var cx = x + i;
+        if (cx < 0 || cx >= cols) continue;
+        gch[y][cx] = text.charAt(i);
+        gat[y][cx] = attr;
+      }
+    }
+
+    function isFlashing(p, key) {
+      if (!p.hlKey || p.hlKey !== key) return false;
+      var limit = (a.slow || !a.running) ? 3600000 : 700;     /* stays lit when stepping */
+      return nowMs() - p.hlAt < limit;
+    }
+
+    function cellWidth(p) { return p.keyW + 2 + (isLfu(p) ? 2 + p.countDigits : 0) + 1; }
+
+    function drawSlots(p, y, x, width, maxRows) {
+      var cell = cellWidth(p);
+      var perRow = Math.floor(width / cell) > 0 ? Math.floor(width / cell) : 1;
+      var total = Math.min(p.capacity, MAX_SLOTS);
+      var full = p.slots.length >= p.capacity;
+      for (var i = 0; i < total; i++) {
+        var row = Math.floor(i / perRow);
+        if (row >= maxRows) break;
+        var cx = x + (i % perRow) * cell, cy = y + row, box;
+        if (i >= p.slots.length) {                               /* empty slot */
+          put(cy, cx, cell, C_DIM, "[" + rep(".", cell - 3) + "]");
+          continue;
+        }
+        var s = p.slots[i];
+        var k = padR(s.key.substring(0, p.keyW), p.keyW);
+        box = isLfu(p) ? "[" + k + " x" + padR(s.freq, p.countDigits) + "]" : "[" + k + "]";
+        var attr = 0;
+        if (isFlashing(p, s.key)) attr = p.hlColor | A_BOLD | A_REV;
+        else if (i === 0 && full) attr = C_EVICT | A_BOLD;       /* next victim */
+        put(cy, cx, cell, attr, box);
+      }
+    }
+
+    function drawNextVictim(p, y, x, width) {
+      if (p.slots.length < p.capacity) {
+        put(y, x, width, C_DIM, " not full yet (" + (p.capacity - p.slots.length) + " free): nothing is evicted");
+        return;
+      }
+      var v = p.slots[0];
+      if (!isLfu(p)) put(y, x, width, C_EVICT | A_BOLD, " NEXT VICTIM " + v.key + ": least recently used");
+      else if (p.slots.length > 1 && p.slots[1].freq === v.freq)
+        put(y, x, width, C_EVICT | A_BOLD, " NEXT VICTIM " + v.key + ": fewest uses (x" + v.freq + "), tie -> oldest");
+      else put(y, x, width, C_EVICT | A_BOLD, " NEXT VICTIM " + v.key + ": fewest uses (x" + v.freq + ")");
+    }
+
+    function drawPanel(p, x0, width, height) {
+      var y = 0, inner = width - 2, i;
+      put(y++, x0, inner, A_REV | A_BOLD,
+          " " + padR(isLfu(p) ? "LFU - Least Frequently Used" : "LRU - Least Recently Used", inner - 1));
+
+      var c = shown(p), total = c.hits + c.misses;
+      var rate = total ? 100 * c.hits / total : 0;
+      put(y++, x0, inner, 0, " hits " + c.hits + "   misses " + c.misses + "   evicted " + c.evictions +
+                             "   saved " + c.saved_ms + " ms");
+
+      var barW = inner - 18 > 5 ? inner - 18 : 5;
+      var filled = Math.floor(rate / 100 * barW);
+      var bar = "";
+      for (i = 0; i < barW; i++) bar += i < filled ? "#" : "-";
+      put(y++, x0, inner, C_HIT, " hit rate " + padL(f1(rate), 5) + "% [" + bar + "]");
+
+      var levels = "_.-=*#", trend = "";
+      var show = Math.min(p.history.length, inner - 9);
+      for (i = 0; i < show && i < HISTORY; i++)
+        trend += levels.charAt(Math.floor(p.history[p.history.length - show + i] * 5.0 + 0.5));
+      put(y++, x0, inner, C_UPDATE, " trend    " + trend);
+
+      put(y++, x0, inner, A_BOLD, " SLOTS  red = out first, end = safest");
+      var cap = Math.min(p.capacity, MAX_SLOTS);
+      var perRow = Math.floor((inner - 1) / cellWidth(p)) > 0 ? Math.floor((inner - 1) / cellWidth(p)) : 1;
+      var nrows = Math.ceil(cap / perRow);
+      var room = height - y - 8;                    /* leave 8 rows: victim, story, log */
+      if (nrows > room) nrows = room > 1 ? room : 1;
+      drawSlots(p, y, x0 + 1, inner - 1, nrows);
+      y += nrows;
+
+      drawNextVictim(p, y++, x0, inner);
+
+      put(y++, x0, inner, A_BOLD, " LAST REQUEST");
+      for (i = 0; i < FLOW_LINES; i++) {
+        if (i < p.flow.length) put(y, x0, inner, p.flow[i].color | (i === 0 ? A_BOLD : 0), " " + p.flow[i].text);
+        else if (i === 0) put(y, x0, inner, C_DIM, " (waiting for traffic - press space, or n for one request)");
+        y++;
+      }
+
+      put(y++, x0, inner, A_BOLD, " EVENT LOG");
+      var avail = Math.min(height - y, LOG_LINES);
+      var count = Math.min(p.log.length, avail);
+      for (i = 0; i < count; i++) {
+        var l = p.log[p.log.length - count + i];
+        put(y + i, x0, inner, l.color, " " + l.text);
+      }
+    }
+
+    function drawBanner(y) {
+      var l = shown(panels[0]), r = shown(panels[1]);
+      var tl = l.hits + l.misses, tr = r.hits + r.misses;
+      if (tl < 10 || tr < 10) { put(y, 0, cols, C_DIM, " comparison appears after ~10 requests"); return; }
+      var rl = 100 * l.hits / tl, rr = 100 * r.hits / tr, diff = rl - rr;
+      var nl = label(panels[0]), nr = label(panels[1]);
+      if (diff > -0.05 && diff < 0.05)
+        put(y, 0, cols, A_BOLD, " " + nl + " and " + nr + " are tied at " + f1(rl) + "% hit rate");
+      else if (diff > 0)
+        put(y, 0, cols, C_HIT | A_BOLD, " " + nl + " leads " + nr + " by " + f1(diff) + " points of hit rate  (" + f1(rl) + "% vs " + f1(rr) + "%)");
+      else
+        put(y, 0, cols, C_HIT | A_BOLD, " " + nr + " leads " + nl + " by " + f1(-diff) + " points of hit rate  (" + f1(rr) + "% vs " + f1(rl) + "%)");
+    }
+
+    function drawStatus(y) {
+      var queued = 0;
+      for (var i = 0; i < panels.length; i++) queued += panels[i].queue.length;
+      put(y, 0, cols, A_BOLD | (a.running ? C_HIT : C_MISS), " " + padR(a.running ? "RUNNING" : "STOPPED", 8));
+      var speed = a.slow ? "SLOW MOTION " + Math.round(a.slowMs) + " ms/step" : g4(a.rate) + " req/s";
+      var target = a.target === 0 ? "both" : label(panels[a.target - 1]);
+      put(y, 9, cols - 9, 0, a.pattern + ", " + a.keys + " keys, " + speed + "   sent " + a.sent +
+                             (queued ? "   (events queued)" : "") + "   commands -> " + target);
+    }
+
+    function drawKeys(y) {
+      var t = cols >= 80 ? " spc run  s slow  n step  +/- speed  1-4 pattern  r reset  : cmd  h help  q quit"
+                         : " spc run s slow n step 1-4 pattern : cmd v view h help";
+      put(y, 0, cols, A_REV, padR(t, cols));
+    }
+
+    function drawHelp(page) {
+      var text = HELP[page - 1], y = 0;
+      for (var i = 0; i < text.length; i++) {
+        var lines = wrapLine(text[i], cols);
+        for (var k = 0; k < lines.length && y < rows - 1; k++) put(y++, 0, cols, i === 0 ? A_BOLD : 0, lines[k]);
+      }
+      put(rows - 1, 0, cols, A_REV, padR(page < HELP_PAGES ? " any key: next page (1/2)" : " any key: close (2/2)", cols));
+    }
+
+    function singlePanel() { return cols < SINGLE_BELOW; }
+
+    function drawAll() {
+      clearGrid();
+      if (a.helpPage) { drawHelp(a.helpPage); return; }
+      var height = rows - BOTTOM_ROWS, i;
+      if (singlePanel()) {
+        drawPanel(panels[a.view], 0, cols, height);
+        var chip = a.view === 0 ? "[LRU] LFU" : "LRU [LFU]";    /* click / v to switch */
+        put(0, cols - chip.length - 1, chip.length, A_REV | A_BOLD, chip);
+      } else {
+        var width = Math.floor(cols / 2);
+        for (i = 0; i < 2; i++) {
+          drawPanel(panels[i], i * width, width, height);
+          if (i < 1) for (var r = 0; r < height; r++) put(r, (i + 1) * width - 1, 1, 0, "|");
+        }
+      }
+      drawBanner(rows - 4);
+      if (a.typing) put(rows - 3, 0, cols, A_BOLD, ":" + a.input + "_");
+      else put(rows - 3, 0, cols, a.message.color | A_BOLD, " " + a.message.text);
+      drawStatus(rows - 2);
+      drawKeys(rows - 1);
+    }
+
+    /* Grid -> innerHTML: runs of equal attr become one span. */
+    function attrClass(at) {
+      var c = CLS[at & 7];
+      if (at & A_BOLD) c += (c ? " " : "") + "bold";
+      if (at & A_REV) c += (c ? " " : "") + "rev";
+      return c;
+    }
+    function render() {
+      var out = [];
+      for (var r = 0; r < rows; r++) {
+        var line = "", x = 0;
+        while (x < cols) {
+          var at = gat[r][x], run = "";
+          while (x < cols && gat[r][x] === at) run += gch[r][x++];
+          line += at ? '<span class="' + attrClass(at) + '">' + esc(run) + "</span>" : esc(run);
+        }
+        out.push(line);
+      }
+      return out.join("\n");
+    }
+
+    function draw() {
+      cols = computeCols();
+      drawAll();
+      var html = render();
+      if (html !== lastHtml) { preEl.innerHTML = html; lastHtml = html; }
+    }
+
+    /* ---- measuring the character cell ---- */
+    function measure() {
+      try {
+        var s = document.createElement("span");
+        s.style.cssText = "position:absolute;visibility:hidden;white-space:pre;left:0;top:0";
+        s.textContent = rep("M", 20);
+        preEl.appendChild(s);
+        var rect = s.getBoundingClientRect();
+        preEl.removeChild(s);
+        if (rect.width > 0) { charW = rect.width / 20; lineH = rect.height; }
+        if (typeof getComputedStyle === "function") {
+          var cs = getComputedStyle(preEl);
+          padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+        }
+      } catch (e) { /* keep previous values */ }
+      lastHtml = null;                                 /* the measuring span may have wiped the grid */
+    }
+    function computeCols() {
+      var w = (preEl.clientWidth || 0) - padX;
+      return clamp(Math.floor(w / (charW || 8)), MIN_COLS, MAX_COLS);
+    }
+
+    /* ==================================================================
+     * Keyboard (handle_key / type_key)
+     * ================================================================ */
+    function typeKey(ch) {
+      if (ch === "Enter") { a.typing = false; if (a.input) runCommand(a.input); }
+      else if (ch === "Escape") a.typing = false;
+      else if (ch === "Backspace") a.input = a.input.substring(0, a.input.length - 1);
+      else if (ch.length === 1 && ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) < 127 && a.input.length < 127) a.input += ch;
+      return true;
+    }
+
+    function handleKey(ch) {
+      ch = String(ch);
+      if (a.helpPage) { a.helpPage = a.helpPage < HELP_PAGES ? a.helpPage + 1 : 0; return true; }
+      if (a.typing) return typeKey(ch);
+      switch (ch) {
+        case "q": case "Q": setRunning(false); return true;
+        case "h": case "H": case "?": a.helpPage = 1; return true;
+        case " ": case "p": case "P": setRunning(!a.running); return true;
+        case "n": case "N": stepOnce(); return true;
+        case "s": case "S": toggleSlow(); return true;
+        case "+": case "=":
+          if (a.slow) { a.slowMs = stepIn(SLOW_STEPS, a.slowMs, -1); msg(C_UPDATE, "slow motion step: " + Math.round(a.slowMs) + " ms"); }
+          else { a.rate = stepIn(RATES, a.rate, +1); msg(C_UPDATE, "traffic: " + g4(a.rate) + " requests per second"); }
+          return true;
+        case "-": case "_":
+          if (a.slow) { a.slowMs = stepIn(SLOW_STEPS, a.slowMs, +1); msg(C_UPDATE, "slow motion step: " + Math.round(a.slowMs) + " ms"); }
+          else { a.rate = stepIn(RATES, a.rate, -1); msg(C_UPDATE, "traffic: " + g4(a.rate) + " requests per second"); }
+          return true;
+        case "1": setPattern("uniform"); return true;
+        case "2": setPattern("zipf"); return true;
+        case "3": setPattern("scan"); return true;
+        case "4": setPattern("shift"); return true;
+        case "[": setKeys(stepIn(KEY_COUNTS, a.keys, -1)); return true;
+        case "]": setKeys(stepIn(KEY_COUNTS, a.keys, +1)); return true;
+        case "r": case "R": resetAll(); return true;
+        case "t": case "T":
+          a.target = (a.target + 1) % 3;
+          msg(C_UPDATE, "your commands now go to: " + (a.target === 0 ? "both" : label(panels[a.target - 1])));
+          return true;
+        case "v": case "V":
+          if (singlePanel()) { a.view = 1 - a.view; msg(C_UPDATE, "showing " + label(panels[a.view])); }
+          else msg(C_UPDATE, "both panels are visible");
+          return true;
+        case ":": case "/": a.typing = true; a.input = ""; return true;
+      }
+      return false;
+    }
+
+    function pressKey(ch) {
+      var used = handleKey(ch);
+      if (used && !destroyed) draw();
+      return used;
+    }
+
+    function onKeyDown(e) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      var k = e.key;
+      if (k === "Spacebar") k = " ";
+      if (typeof k !== "string") return;
+      if (k.length !== 1 && k !== "Enter" && k !== "Escape" && k !== "Backspace") return;
+      if (pressKey(k)) e.preventDefault();
+    }
+
+    function onClick(e) {
+      if (preEl.focus) preEl.focus();
+      if (!singlePanel() || a.helpPage || !e || !preEl.getBoundingClientRect) return;
+      var rect = preEl.getBoundingClientRect();
+      var col = Math.floor((e.clientX - rect.left - padX / 2) / (charW || 8));
+      var row = Math.floor((e.clientY - rect.top) / (lineH || 16));
+      if (row === 0 && col >= cols - 11) pressKey("v");        /* the LRU/LFU chip */
+    }
+
+    function onResize() { measure(); }
+
+    /* ==================================================================
+     * Main loop: ~every frame do traffic + slow motion; every 100 ms refresh + redraw
+     * ================================================================ */
+    var raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : function (f) { return setTimeout(f, 16); };
+    var caf = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;
+
+    function frame() {
+      if (destroyed) return;
+      var now = nowMs();
+      var dt = (now - lastTick) / 1000;
+      lastTick = now;
+      trafficTick(dt > 0.2 ? 0.2 : dt);
+      slowMotionStep();
+      if (now - lastDraw >= REFRESH_MS) {
+        refreshAll();
+        lastDraw = now;
+        draw();
+      }
+      timer = raf(frame);
+    }
+
+    /* ---- public API ---- */
+    function setOpts(o) {
+      o = o || {};
+      if (o.capacity >= 1 && Math.floor(o.capacity) !== capacity) {
+        capacity = Math.floor(o.capacity);
+        buildPanels();
+        a.sent = 0;
+        restartWorkload();
+        refreshAll();
+      }
+      if (o.keys >= 1) { a.keys = Math.floor(o.keys); restartWorkload(); }
+      if (PATTERNS.indexOf(o.pattern) >= 0) setPattern(o.pattern);
+      if (o.rate > 0) a.rate = o.rate;
+      if (o.slowMs > 0) a.slowMs = o.slowMs;
+      if (o.slow !== undefined && !!o.slow !== a.slow) toggleSlow();
+      if (o.running !== undefined) setRunning(o.running);
+      if (o.target === 0 || o.target === 1 || o.target === 2) a.target = o.target;
+      if (o.view === 0 || o.view === 1) a.view = o.view;
+      if (typeof o.onSample === "function") opts.onSample = o.onSample;
+      draw();
+    }
+
+    function command(line) {
+      line = String(line).replace(/^[:\/]/, "");
+      if (line.replace(/\s/g, "")) runCommand(line);
+      draw();
+    }
+
+    function destroy() {
+      destroyed = true;
+      caf(timer);
+      if (preEl.removeEventListener) {
+        preEl.removeEventListener("keydown", onKeyDown);
+        preEl.removeEventListener("click", onClick);
+      }
+      if (typeof window !== "undefined" && window.removeEventListener) window.removeEventListener("resize", onResize);
+    }
+
+    function buttons() {
+      return [
+        { label: "run / stop", key: " " }, { label: "step", key: "n" }, { label: "slow", key: "s" },
+        { label: "faster", key: "+" }, { label: "slower", key: "-" },
+        { label: "uniform", key: "1" }, { label: "zipf", key: "2" }, { label: "scan", key: "3" }, { label: "shift", key: "4" },
+        { label: "fewer keys", key: "[" }, { label: "more keys", key: "]" },
+        { label: "reset", key: "r" }, { label: "target", key: "t" }, { label: "LRU/LFU", key: "v" },
+        { label: "cmd", key: ":" }, { label: "Enter", key: "Enter" }, { label: "Esc", key: "Escape" },
+        { label: "help", key: "h" }
+      ];
+    }
+
+    /* ---- startup ---- */
+    buildPanels();
+    restartWorkload();
+    msg(C_UPDATE, "press h for help");
+    if (preEl.setAttribute) { preEl.setAttribute("dir", "ltr"); preEl.setAttribute("tabindex", "0"); }
+    if (preEl.classList && preEl.classList.add) preEl.classList.add("tui");
+    preEl.addEventListener("keydown", onKeyDown);
+    preEl.addEventListener("click", onClick);
+    if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("resize", onResize);
+    measure();
+    if (typeof document !== "undefined" && document.fonts && document.fonts.ready && document.fonts.ready.then)
+      document.fonts.ready.then(function () { if (!destroyed) { measure(); draw(); } });
+    refreshAll();
+    draw();
+    timer = raf(frame);
+
+    viewer.key = pressKey;
+    viewer.command = command;
+    viewer.setOpts = setOpts;
+    viewer.start = function () { setRunning(true); draw(); };
+    viewer.stop = function () { setRunning(false); draw(); };
+    viewer.destroy = destroy;
+    viewer.buttons = buttons;
+    return viewer;
+  }
+
+  /* Dark terminal, own 7-colour palette (independent of the page theme). */
+  var CSS =
+    ".tui{background:#0e1318;color:#cfd6dd;white-space:pre;overflow:hidden;margin:0;" +
+    "font-family:'IBM Plex Mono',ui-monospace,Menlo,Consolas,monospace;font-size:13px;line-height:1.25;" +
+    "text-align:left;direction:ltr;unicode-bidi:isolate;cursor:text}" +
+    ".tui:focus-visible{outline:2px solid #5ec0de;outline-offset:2px}" +
+    ".tui .a-hit{--c:#5fd38d;color:var(--c)}" +
+    ".tui .a-miss{--c:#e6c34a;color:var(--c)}" +
+    ".tui .a-insert{--c:#5ec0de;color:var(--c)}" +
+    ".tui .a-evict{--c:#f0626b;color:var(--c)}" +
+    ".tui .a-delete{--c:#d28be0;color:var(--c)}" +
+    ".tui .a-update{--c:#6ea8fe;color:var(--c)}" +
+    ".tui .a-dim{--c:#7d8790;color:var(--c)}" +
+    ".tui .bold{font-weight:700}" +
+    ".tui .rev{background:var(--c,#cfd6dd);color:#0e1318}";
+
+  E.createViewer = createViewer;
+  E.viewerCSS = CSS;
+})();
+
+</script>
+<script>
+(function () {
+"use strict";
+function $(s, r) { return (r || document).querySelector(s); }
+function $$(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
+function el(tag, attrs, kids) {
+  var e = document.createElement(tag);
+  if (attrs) for (var k in attrs) {
+    if (k === "class") e.className = attrs[k];
+    else if (k === "text") e.textContent = attrs[k];
+    else if (k === "html") e.innerHTML = attrs[k];
+    else if (k.slice(0, 2) === "on") e.addEventListener(k.slice(2), attrs[k]);
+    else e.setAttribute(k, attrs[k]);
+  }
+  (kids || []).forEach(function (c) { if (c) e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+  return e;
+}
+function esc(s) { return String(s).replace(/[&<>]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]; }); }
+/* bilingual helpers: ENL(t) = English line as HTML string, enEl(t) = as element, md(t) = escape + `code` */
+function ENL(t) { return '<span class="en tx" dir="ltr">' + esc(t) + '</span>'; }
+function enEl(t) { return el("span", { class: "en tx", dir: "ltr", text: t }); }
+function md(t) { return esc(t).replace(/`([^`]+)`/g, "<code>$1</code>"); }
+function plain(t) { return String(t).replace(/`/g, ""); }
+function btn(text, fn, cls) { return el("button", { type: "button", class: cls || "", text: text, onclick: fn }); }
+/* bilingual button: Arabic caption, then an English line */
+function btn2(ar, en, fn, cls) { return el("button", { type: "button", class: cls || "", onclick: fn }, [ar, enEl(en)]); }
+function setLbl(b, ar, en) { b.textContent = ""; b.appendChild(document.createTextNode(ar)); b.appendChild(enEl(en)); }
+
+/* ---- theme toggle ---- */
+(function () {
+  var modes = ["auto", "light", "dark"], names = { auto: "تلقائي", light: "فاتح", dark: "داكن" }, i = 0, b = $("#theme-btn");
+  b.addEventListener("click", function () {
+    i = (i + 1) % 3;
+    if (modes[i] === "auto") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", modes[i]);
+    b.textContent = "الوضع: " + names[modes[i]];
+  });
+})();
+
+/* ---- table of contents ---- */
+var tocLinks = {};
+(function () {
+  var list = $("#toc-list"), toc = $("#toc"), tb = $("#toc-btn");
+  $$(".sec").forEach(function (s) {
+    var h = $("h2", s), enT = $(".en", h), a = el("a", { href: "#" + s.id }, [h.firstChild.textContent, el("span", { class: "en", text: enT ? enT.textContent : "" })]);
+    a.addEventListener("click", function () { toc.classList.remove("open"); tb.setAttribute("aria-expanded", "false"); });
+    tocLinks[s.id] = a;
+    list.appendChild(el("li", null, [a]));
+  });
+  tb.addEventListener("click", function () {
+    var o = toc.classList.toggle("open"); tb.setAttribute("aria-expanded", o ? "true" : "false");
+  });
+  if ("IntersectionObserver" in window) {
+    var io = new IntersectionObserver(function (es) {
+      es.forEach(function (e) {
+        if (e.isIntersecting) { $$("a", list).forEach(function (a) { a.classList.remove("on"); }); tocLinks[e.target.id].classList.add("on"); }
+      });
+    }, { rootMargin: "-15% 0px -75% 0px" });
+    $$(".sec").forEach(function (s) { io.observe(s); });
+  }
+})();
+
+/* ---- quizzes ---- */
+var OK = ["تمام يا معلم.", "ايوه كده، المخ شغال.", "برافو، فيه حد ذاكر هنا.", "صح. وأنا اللي كنت قلقان عليك."];
+var BAD = ["لأ يا باشا.", "قربت... من بعيد.", "اتخبطت، عادي بنتعلم من الغلط.", "هو ده اللي دخل دماغك؟ طب اسمع."];
+var QI = 0;
+var QZ = {
+s1: [
+ { q: "إيه الفرق الأساسي بين الكاش والباك إند؟", qe: "What is the main difference between the cache and the backend?",
+   o: ["الكاش صغير وسريع وقريب، والباك إند كبير وبطيء وبعيد", "الكاش كبير وبيشيل كل حاجة، والباك إند بيشيل الباقي", "الكاش بيعمل الحسابات والباك إند بيعرض الشاشة", "مفيش فرق، دي أسماء بس"],
+   oe: ["The cache is small, fast and close; the backend is big, slow and far", "The cache is big and holds everything; the backend holds the rest", "The cache does the computing and the backend draws the screen", "No difference, just names"],
+   a: 0, w: "الكاش هو الفريزر، والباك إند هو السوبرماركت. الفايدة كلها إنك متنزلش السوبرماركت إلا لما تضطر.", we: "The cache is the freezer, the backend is the supermarket. The whole point is to avoid going to the supermarket unless you must." },
+ { q: "ليه الكاش لازم يبقى صغير؟", qe: "Why does the cache have to be small?",
+   o: ["عشان لغة سي مبتسمحش بمصفوفات كبيرة", "عشان لو كبر بقى هو المصدر نفسه، والذاكرة السريعة غالية ومحدودة", "عشان يبان شيك", "مفيش سبب، دي عادة"],
+   oe: ["Because C does not allow big arrays", "Because if it grew it would become the source itself, and fast memory is expensive and limited", "To look elegant", "No reason, just a habit"],
+   a: 1, w: "لو الكاش يشيل كل حاجة مكنتش هتحتاج باك إند أصلًا. الصغر هو اللي بيخلّينا نحتاج قاعدة طرد.", we: "If the cache held everything you would not need a backend at all. Being small is what forces us to have an eviction rule." },
+ { q: "في تشبيه المطبخ، الكي هو...", qe: "In the kitchen analogy, the key is...",
+   o: ["البيضة نفسها", "اسم الحاجة اللي بتدوّر بيه (والفاليو هي الحاجة نفسها)", "التلاجة", "السوبرماركت"],
+   oe: ["The egg itself", "The name you look something up by (the value is the thing itself)", "The fridge", "The supermarket"],
+   a: 1, w: "الكي هو الاسم على الرف، والفاليو هي اللي جوه. زي `key7` وقيمته.", we: "The key is the label on the shelf, the value is what is inside. Like key7 and its value." }],
+s2: [
+ { q: "عندك 30 هِت و 10 ميس. نسبة الهِت كام؟", qe: "You have 30 hits and 10 misses. What is the hit rate?",
+   o: ["25%", "75%", "30%", "300%"], a: 1, w: "30 ÷ (30+10) = 0.75. القسمة على المجموع مش على الميسات بس.", we: "30 / (30+10) = 0.75. Divide by the total, not just by the misses." },
+ { q: "1000 طلب، نسبة هِت 90%، ورحلة الباك إند 50 ميلي ثانية. كام ميلي ثانية اتوفروا؟", qe: "1000 requests, 90% hit rate, 50 ms per backend trip. How many ms were saved?",
+   o: ["5,000", "45,000", "50,000", "900"], a: 1, w: "900 هِت × 50 = 45,000 ميلي ثانية. كل هِت بيوفر رحلة كاملة.", we: "900 hits x 50 ms = 45,000 ms. Every hit saves a whole trip." },
+ { q: "لما نسبة الهِت تزيد، إيه اللي بيقل؟", qe: "When the hit rate goes up, what goes down?",
+   o: ["عدد الرحلات للباك إند", "الكاباسيتي", "عدد المفاتيح الممكنة", "مفيش حاجة بتتغير"],
+   oe: ["The number of backend trips", "The capacity", "The number of possible keys", "Nothing changes"],
+   a: 0, w: "هِت أكتر يعني ميس أقل يعني رحلات أقل. ده اللي بنشتري الكاش عشانه.", we: "More hits means fewer misses means fewer trips. That is what we buy a cache for." }],
+s3: [
+ { q: "إمتى بالظبط بيحصل إيفيكشن؟", qe: "When exactly does an eviction happen?",
+   o: ["كل ما يجي طلب جديد", "لما الكاش يبقى مليان ويجي مفتاح جديد مش موجود", "لما نعمل `DEL`", "لما نعمل `GET` على مفتاح موجود"],
+   oe: ["On every new request", "When the cache is full and a new key that is not present arrives", "When we run DEL", "When we run GET on an existing key"],
+   a: 1, w: "شرطين مع بعض: مليان + مفتاح جديد. أي حاجة غير كده مفيهاش طرد.", we: "Two conditions together: full + a new key. Anything else means no eviction." },
+ { q: "الكاش مليان وعملت `SET` على مفتاح موجود فعلًا. إيه اللي يحصل؟", qe: "The cache is full and you SET a key that already exists. What happens?",
+   o: ["بيطرد الضحية", "القيمة بتتغير من غير طرد (تحديث)", "رد خطأ", "الكاش كله بيتمسح"],
+   oe: ["It evicts the victim", "The value changes with no eviction (an update)", "An ERR reply", "The whole cache is wiped"],
+   a: 1, w: "المفتاح موجود، يعني مفيش حاجة جديدة تحتاج مكان. بيتحدّث وبيتحسب استخدام.", we: "The key exists, so nothing new needs space. It is updated and counts as a use." },
+ { q: "مين بيقرر الضحية؟", qe: "Who decides the victim?",
+   o: ["العميل", "بوليسي الإيفيكشن (إل آر يو أو إل إف يو)", "نظام التشغيل", "الباك إند"],
+   oe: ["The client", "The eviction policy (LRU or LFU)", "The operating system", "The backend"],
+   a: 1, w: "ده شغل البوليسي بس. والاتنين بيشتركوا في كل حاجة تانية.", we: "That is the policy's job only. Both share everything else." }],
+s4: [
+ { q: "كاش إل آر يو سعته 3 فيه `A` و `B` و `C` (`A` أقدم واحد). عملنا `GET A` وبعدين `GET D`. مين اتطرد؟", qe: "An LRU cache of capacity 3 holds A, B, C (A is the oldest). We run GET A and then GET D. Who was evicted?",
+   o: ["`A`", "`B`", "`C`", "`D`"], a: 1, w: "`GET A` نقل `A` لطرف الأمان، فالأقدم بقى `B`. ده المعنى الحرفي لـ\"الأقل استخدامًا مؤخرًا\".", we: "GET A moved A to the safe end, so the oldest became B. That is the literal meaning of least recently used." },
+ { q: "الإل آر يو بيبص على إيه عشان يحدد الضحية؟", qe: "What does LRU look at to pick the victim?",
+   o: ["عدد مرات الاستخدام", "ترتيب آخر استخدام (مين اتلمس من زمان)", "حجم الفاليو", "اسم المفتاح"],
+   oe: ["The number of uses", "The order of last use (who was touched longest ago)", "The size of the value", "The name of the key"],
+   a: 1, w: "مفيش عدّادات في إل آر يو، بس ترتيب. العدّادات دي شغل إل إف يو.", we: "LRU has no counters, only ordering. Counters are LFU's business." },
+ { q: "إيه نقطة ضعف إل آر يو الكبيرة؟", qe: "What is LRU's big weakness?",
+   o: ["السكان التسلسلي الكبير بيكنس كل المفاتيح المفيدة", "مبيشتغلش مع أكتر من 3 مفاتيح", "بياخد ذاكرة كتير", "مبيعرفش يعمل هِت"],
+   oe: ["A big sequential scan sweeps out all the useful keys", "It does not work with more than 3 keys", "It uses a lot of memory", "It cannot produce a hit"],
+   a: 0, w: "قراءة كل المفاتيح بالدور بتخلّي كل مفتاح \"جديد\" وتطرد اللي كان مفيد. السكان هو كابوس إل آر يو.", we: "Reading every key in turn makes every key look recent and evicts the useful ones. Scan is LRU's nightmare." }],
+s5: [
+ { q: "`A` عدّاده `x2` و `B` `x1` و `C` `x1` (`B` أقدم من `C`) والكاش مليان ويجي `D`. مين يتطرد في إل إف يو؟", qe: "A has counter x2, B x1, C x1 (B older than C), the cache is full and D arrives. Who is evicted in LFU?",
+   o: ["`A`", "`B`", "`C`", "`D`"], a: 1, w: "أقل عدّاد هو `x1`، وبين `B` و `C` بنختار الأقدم: `B`. `A` محمي بعدّاده.", we: "The lowest counter is x1, and between B and C we pick the older: B. A is protected by its counter." },
+ { q: "الإل إف يو بيعاني في أنهي نمط؟", qe: "Which pattern does LFU suffer from?",
+   o: ["`zipf` (قلة مشهورة)", "`shift` (المفضلين بيتغيروا)", "`uniform`", "مفيش"],
+   oe: ["zipf (a few popular keys)", "shift (the favourites change)", "uniform", "None"],
+   a: 1, w: "المفاتيح القديمة بعدّادات عالية بتفضل محتلة الكاش حتى بعد ما الناس نسيتها.", we: "Old keys with high counters keep occupying the cache even after people forget them." },
+ { q: "سكان بعدد مفاتيح أكبر من السعة. كام هِت هيطلعوا؟", qe: "A scan over more keys than the capacity. How many hits come out?",
+   o: ["صفر للاتنين", "إل إف يو بس بيكسب", "إل آر يو بس بيكسب", "نص الطلبات"],
+   oe: ["Zero for both", "Only LFU wins", "Only LRU wins", "Half of the requests"],
+   a: 0, w: "كل مفتاح بيتطرد قبل ما دوره يرجع، سواء إل آر يو ولا إل إف يو. مفيش بوليسي بتنقذك هنا.", we: "Every key is evicted before its turn comes back, for LRU and LFU alike. No policy saves you here." }],
+s6: [
+ { q: "الضحية في نظام الباكتس هي...", qe: "In the buckets system the victim is...",
+   o: ["أحدث مفتاح في أعلى باكت", "أقدم مفتاح في أقل باكت", "مفتاح عشوائي", "أول مفتاح في الهاش تيبل"],
+   oe: ["The newest key in the highest bucket", "The oldest key in the lowest bucket", "A random key", "The first key in the hash table"],
+   a: 1, w: "`lowest.oldest`. من غير بحث ولا ترتيب: مؤشر مباشر.", we: "lowest.oldest. No search and no sorting: a direct pointer." },
+ { q: "لما مفتاح بيتستخدم في إل إف يو، إيه بيحصل له؟", qe: "When a key is used in LFU, what happens to it?",
+   o: ["بيتحذف", "بينتقل للباكت اللي فوقه (`x+1`) في طرف الأحدث", "بيفضل مكانه", "بيتحول لإل آر يو"],
+   oe: ["It is deleted", "It moves to the bucket above it (x+1) at the newest end", "It stays where it is", "It turns into LRU"],
+   a: 1, w: "ودي بالظبط اللي بتفرّق إل إف يو عن إل آر يو: إل آر يو بيفضل في نفس الباكت.", we: "That is exactly what separates LFU from LRU: LRU stays in the same bucket." },
+ { q: "ليه العمليات `O(1)`؟", qe: "Why are the operations O(1)?",
+   o: ["لأن السي بي يو سريع", "لأن كل عملية بتحرّك كام بوينتر بس من غير بحث أو سورت", "لأن الكاش صغير", "لأننا بنكتب بلغة سي"],
+   oe: ["Because the CPU is fast", "Because each operation moves a few pointers with no search or sort", "Because the cache is small", "Because we write in C"],
+   a: 1, w: "`O(1)` يعني الوقت ميتأثرش بحجم الكاش. بحث أو سورت كانوا هيبوّظوها.", we: "O(1) means the time does not depend on the cache size. A search or a sort would have ruined it." }],
+s7: [
+ { q: "الكولّيجن يعني...", qe: "A collision means...",
+   o: ["مفتاحين طلعوا لنفس السلوت", "الهاش رجع صفر", "الكاش اتملى", "المفتاح طويل زيادة"],
+   oe: ["Two keys landed in the same slot", "The hash returned zero", "The cache got full", "The key is too long"],
+   a: 0, w: "السلوتس قليلة والمفاتيح كتير، فالتصادم طبيعي وعادي.", we: "Slots are few and keys are many, so a collision is normal." },
+ { q: "بنحل الكولّيجن إزاي؟", qe: "How do we resolve a collision?",
+   o: ["بنطرد واحد منهم", "السلوت بيمسك سلسلة (لينكد ليست) من المفاتيح", "بنغيّر اسم المفتاح", "بنرجّع `ERR`"],
+   oe: ["We evict one of them", "The slot holds a chain (linked list) of keys", "We rename the key", "We return ERR"],
+   a: 1, w: "بنمشي على السلسلة ونقارن الأسماء بـ `strcmp` لحد ما نلاقي المفتاح.", we: "We walk along the chain and compare names with strcmp until we find the key." },
+ { q: "ليه `nslots = 2 × capacity`؟", qe: "Why is nslots = 2 x capacity?",
+   o: ["عشان السلاسل تفضل قصيرة والبحث سريع", "عشان `djb2` بيحتاج رقم زوجي", "عشان إل إف يو", "تصادف"],
+   oe: ["So the chains stay short and lookup stays fast", "Because djb2 needs an even number", "Because of LFU", "A coincidence"],
+   a: 0, w: "كل ما السلوتس أكتر، التصادم أقل والسلاسل أقصر.", we: "The more slots, the fewer collisions and the shorter the chains." }],
+s8: [
+ { q: "ليه الأب بيعمل `_exit(0)` بعد `fork()`؟", qe: "Why does the parent call _exit(0) after fork()?",
+   o: ["عشان الشيل يرجع يشتغل والابن يكمل في الخلفية", "عشان يوفر ذاكرة", "عشان الابن يبقى أب", "عشان يبعت سيجنال"],
+   oe: ["So the shell comes back and the child continues in the background", "To save memory", "So the child becomes a parent", "To send a signal"],
+   a: 0, w: "التيرمنال شايف إن البرنامج خلص ويرجّعلك البرومبت، والابن بيكمل.", we: "The terminal sees the program finished and gives you the prompt back, while the child carries on." },
+ { q: "`setsid()` بتعمل إيه؟", qe: "What does setsid() do?",
+   o: ["بتعمل سيشن جديدة من غير تيرمنال متحكم، فقفل التيرمنال أو `Ctrl-C` مبيطولوش الديمون", "بتبعت ستاتس", "بتفتح سوكت", "بتمسح اللوج"],
+   oe: ["It creates a new session with no controlling terminal, so closing the terminal or Ctrl-C cannot reach the daemon", "It sends stats", "It opens a socket", "It clears the log"],
+   a: 0, w: "الديمون بقى مقطوع الصلة بالتيرمنال اللي ابتدا منه.", we: "The daemon is now cut off from the terminal it started from." },
+ { q: "بعتنا `SIGUSR1` للديمون. إيه اللي يحصل؟", qe: "We sent SIGUSR1 to the daemon. What happens?",
+   o: ["بيقفل", "بيكتب سطر ستاتس في اللوج", "بيتجاهله", "بيعمل ريسيت للكاش"],
+   oe: ["It shuts down", "It writes a stats line to the log", "It ignores it", "It resets the cache"],
+   a: 1, w: "ودي الطريقة اللي بتشوف بيها حالة ديمون مفيهوش تيرمنال يطبع عليه.", we: "That is how you see the state of a daemon that has no terminal to print on." }],
+s9: [
+ { q: "السلوت رقم 0 في مصفوفة `poll` هو...", qe: "Slot 0 of the poll array is...",
+   o: ["أول عميل", "الليسنينج سوكت: لما يبقى جاهز يبقى فيه حد جديد عايز يتصل", "ملف اللوج", "`stdin`"],
+   oe: ["The first client", "The listening socket: when it is ready someone new wants to connect", "The log file", "stdin"],
+   a: 1, w: "ساعتها بنعمل `accept_client()`. الباقي كلهم عملاء متصلين.", we: "Then we call accept_client(). All the others are connected clients." },
+ { q: "الميزة الكبيرة لثريد واحد + `poll()`؟", qe: "What is the big advantage of one thread + poll()?",
+   o: ["مفيش لوكس ولا ريس كونديشن على الكاش", "أسرع 100 مرة دايمًا", "مبيحتاجش ذاكرة", "بيشتغل على الشبكة بس"],
+   oe: ["No locks and no race conditions on the cache", "Always 100 times faster", "It needs no memory", "It works over the network only"],
+   a: 0, w: "حد واحد بس بيلمس الكاش في أي لحظة، فالحماية مش مطلوبة.", we: "Only one party touches the cache at any moment, so no protection is needed." },
+ { q: "`poll(fds, n, 500)` معناها...", qe: "poll(fds, n, 500) means...",
+   o: ["استنى لحد 500 ميلي ثانية أو لحد ما واحد يبقى جاهز وارجع", "اطبع 500 مرة", "ابعت 500 بايت", "اقفل بعد 500 عميل"],
+   oe: ["Wait up to 500 ms or until one is ready, then return", "Print 500 times", "Send 500 bytes", "Close after 500 clients"],
+   a: 0, w: "وده بيخلّي اللوب تصحى مرتين في الثانية على الأقل وتشوف علم الإيقاف.", we: "That makes the loop wake at least twice a second and check the stop flag." }],
+s10: [
+ { q: "رد `GET` على مفتاح مش موجود؟", qe: "What is the reply to GET on a missing key?",
+   o: ["`ERR`", "`MISS value-of-<key>` (والقيمة اتخزنت)", "`NOTFOUND`", "`HIT`"],
+   oe: ["ERR", "MISS value-of-<key> (and the value got stored)", "NOTFOUND", "HIT"],
+   a: 1, w: "`NOTFOUND` ده للـ `DEL`. الـ `GET` بيجيب من الباك إند ويخزّن (`read-through`).", we: "NOTFOUND is for DEL. GET fetches from the backend and stores it (read-through)." },
+ { q: "كتبت `GET` من غير مفتاح. الرد؟", qe: "You typed GET with no key. The reply?",
+   o: ["`MISS`", "`ERR missing key`", "`OK`", "مفيش رد"],
+   oe: ["MISS", "ERR missing key", "OK", "No reply"],
+   a: 1, w: "الديمون عمره ما يقع من كلام غلط: بيرد `ERR` ويكمّل.", we: "The daemon never crashes on bad input: it replies ERR and carries on." },
+ { q: "`DUMP` على كاش إل آر يو بيطلّع `freq` بكام؟", qe: "DUMP on an LRU cache shows freq as what?",
+   o: ["`1`", "`0`", "عدد الهِتس", "`2`"],
+   oe: ["1", "0", "The number of hits", "2"],
+   a: 1, w: "إل آر يو مبيعدّش، فالرقم صفر. والـ `DUMP` بيبدأ بالضحية الجاية.", we: "LRU does not count, so the number is zero. And DUMP starts with the next victim." }],
+s11: [
+ { q: "ترتيب الإيڤنتس لجيت ميس على كاش فل؟", qe: "What is the order of events for a GET miss on a full cache?",
+   o: ["`insert, evict, miss`", "`miss, evict, insert`", "`evict, miss, insert`", "`miss, insert, evict`"],
+   oe: ["insert, evict, miss", "miss, evict, insert", "evict, miss, insert", "miss, insert, evict"],
+   a: 1, w: "الحكاية: ميس، فمفيش مكان فبنطرد، وبعدين نحط الجديد.", we: "The story: a miss, so there is no room, so we evict, and then we insert the new one." },
+ { q: "إيه الأمر اللي بيخلّي الديمون يبعتلك `EVT`؟", qe: "Which command makes the daemon send you EVT lines?",
+   o: ["`STREAM`", "`SUBSCRIBE`", "`DUMP`", "`STATS`"],
+   oe: ["STREAM", "SUBSCRIBE", "DUMP", "STATS"],
+   a: 1, w: "بعد `SUBSCRIBE` بتفضل متوصل وبتستقبل الأسطر كل ما يحصل إيڤنت.", we: "After SUBSCRIBE you stay connected and receive a line every time an event happens." },
+ { q: "`SET` على مفتاح موجود بيطلّع إيڤنت اسمه؟", qe: "SET on an existing key emits an event called what?",
+   o: ["`insert`", "`update`", "`evict`", "`delete`"],
+   oe: ["insert", "update", "evict", "delete"],
+   a: 1, w: "`insert` للمفاتيح الجديدة بس.", we: "insert is only for new keys." }],
+s12: [
+ { q: "إزاي أعمل خطوة لطلب واحد في الفيوير؟", qe: "How do I step through a single request in the viewer?",
+   o: ["`n`", "`q`", "`r`", "`h`"],
+   oe: ["n", "q", "r", "h"],
+   a: 0, w: "`n` يعني الطلب الجاي. و`q` خروج، و`r` ريسيت، و`h` مساعدة.", we: "n means next. q is quit, r is reset, h is help." },
+ { q: "ليه السلو موشن مفيدة؟", qe: "Why is slow motion useful?",
+   o: ["عشان تشوف الميس والطرد والإدخال منفصلين وتفهم اللي بيحصل", "عشان الكاش يبقى أسرع", "عشان توفر ذاكرة", "مفيش فايدة"],
+   oe: ["To see the miss, the eviction and the insert separately and understand what happens", "So the cache gets faster", "To save memory", "There is no use"],
+   a: 0, w: "في السرعة العادية الإيڤنتس بتعدّي في أقل من لمحة.", we: "At normal speed the events pass in less than a blink." },
+ { q: "ليه الفيوير بيبعت نفس التراففيك لإل آر يو ولإل إف يو؟", qe: "Why does the viewer send the same traffic to LRU and LFU?",
+   o: ["عشان المقارنة عادلة: الفرق في النتيجة يبقى من السياسة وبس", "عشان يوفر على المعالج", "عشان فيه ديمون واحد", "عشان السوكت واحد"],
+   oe: ["So the comparison is fair: any difference in the result comes only from the policy", "To save CPU", "Because there is only one daemon", "Because there is only one socket"],
+   a: 0, w: "الحِمل واحد بنفس الـ `seed`، فأي فرق مصدره السياسة.", we: "The workload is the same with the same seed, so any difference comes from the policy." }],
+s13: [
+ { q: "الفرق الوحيد بين إل آر يو وإل إف يو جوه `touch()` هو...", qe: "The only difference between LRU and LFU inside touch() is...",
+   o: ["الباكت الوجهة: نفس الباكت (إل آر يو) ولا اللي بعده (إل إف يو)", "حجم الهاش تيبل", "اسم الدالة", "الكاباسيتي"],
+   oe: ["The destination bucket: the same bucket (LRU) or the next one (LFU)", "The size of the hash table", "The name of the function", "The capacity"],
+   a: 0, w: "سطر `if (c->policy == LFU)` هو الفرق الكامل بين السياستين.", we: "The line if (c->policy == LFU) is the whole difference between the two policies." },
+ { q: "ليه `cache_set` بيطرد الضحية قبل ما يحط المفتاح الجديد؟", qe: "Why does cache_set evict the victim before inserting the new key?",
+   o: ["عشان مفيش مكان قبل ما نفضّي (`size == capacity`)", "عشان الترتيب الأبجدي", "عشان الهاش", "مفيش سبب"],
+   oe: ["Because there is no room until we free some (size == capacity)", "Because of alphabetical order", "Because of the hash", "No reason"],
+   a: 0, w: "الكاش ميزيدش عن الكاباسيتي أبدًا.", we: "The cache never exceeds its capacity." },
+ { q: "الـ `pending` في `apply_event` بتخدم في إيه؟", qe: "What is pending in apply_event for?",
+   o: ["بتربط الميس والطرد والإدخال في حكاية واحدة", "بتعد الهِتس", "بتحدد السرعة", "بتمسح اللوج"],
+   oe: ["It ties the miss, the eviction and the insert into a single story", "It counts the hits", "It sets the speed", "It clears the log"],
+   a: 0, w: "من غيرها الشاشة هتعرض تلات جمل مفصولة بدل قصة واحدة.", we: "Without it the screen would show three separate sentences instead of one story." }],
+s14: [
+ { q: "أمر بناء كل البرامج؟", qe: "Which command builds all the programs?",
+   o: ["`make`", "`make demo`", "`make test`", "`make clean`"],
+   oe: ["make", "make demo", "make test", "make clean"],
+   a: 0, w: "`demo` بيبني وبيشغّل، و`test` بيشغّل الاختبارات، و`clean` بيمسح.", we: "demo builds and runs, test runs the tests, clean deletes." },
+ { q: "ليه `make test` بيستخدم `AddressSanitizer`؟", qe: "Why does make test use AddressSanitizer?",
+   o: ["عشان يمسك أخطاء الذاكرة (`overflow` و`use-after-free`)", "عشان يسرّع الاختبارات", "عشان يرسم الواجهة", "عشان يشغّل الديمون"],
+   oe: ["To catch memory errors (overflow, use-after-free)", "To speed up the tests", "To draw the UI", "To start the daemon"],
+   a: 0, w: "في لغة سي، غلطة ذاكرة ممكن تعدّي من غير ما تحس. الأداة دي بتفضحها.", we: "In C, a memory bug can slip through unnoticed. ASan exposes it." },
+ { q: "الفلاج اللي بيشغّل `cached` كديمون حقيقي؟", qe: "Which flag runs cached as a real daemon?",
+   o: ["`--daemon`", "`--fast`", "`--bg`", "`--detach`"],
+   oe: ["--daemon", "--fast", "--bg", "--detach"],
+   a: 0, w: "وبيتحط معاه `--log FILE` عشان مفيش تيرمنال يطبع عليه.", we: "It goes with --log FILE because there is no terminal to print to." }],
+final: [
+ { q: "1000 طلب و 250 ميس. نسبة الهِت؟", qe: "1000 requests and 250 misses. What is the hit rate?",
+   o: ["`25%`", "`75%`", "`250%`", "`50%`"],
+   oe: ["25%", "75%", "250%", "50%"],
+   a: 1, w: "750 هِت من 1000 = 75%.", we: "750 hits out of 1000 = 75%." },
+ { q: "الكاش فل وجه `SET` لمفتاح جديد. إيه بيحصل؟", qe: "The cache is full and a SET arrives for a new key. What happens?",
+   o: ["بيرجع `ERR`", "بيطرد الضحية بحسب السياسة وبيدخل الجديد", "بيكبّر الكاش", "بيتجاهل الطلب"],
+   oe: ["It returns ERR", "It evicts the victim according to the policy and inserts the new one", "It grows the cache", "It ignores the request"],
+   a: 1, w: "الكاباسيتي ثابتة.", we: "The capacity is fixed." },
+ { q: "على التسلسل `A A B C D A` وسعة 3، كام هِت لإل آر يو ولإل إف يو؟", qe: "On the sequence A A B C D A with capacity 3, how many hits for LRU and for LFU?",
+   o: ["`1` و `2`", "`2` و `1`", "`3` و `3`", "`0` و `0`"],
+   oe: ["1 and 2", "2 and 1", "3 and 3", "0 and 0"],
+   a: 0, w: "إل إف يو حمى `A` بعدّاده `x2`.", we: "LFU protected A thanks to its counter x2." },
+ { q: "الضحية في نظام الباكتس هي...", qe: "In the bucket system, the victim is...",
+   o: ["أحدث مفتاح في أعلى باكت", "أقدم مفتاح في أقل باكت", "أي مفتاح", "أول مفتاح في الهاش"],
+   oe: ["The newest key in the highest bucket", "The oldest key in the lowest bucket", "Any key", "The first key in the hash"],
+   a: 1, w: "`lowest.oldest`.", we: "lowest.oldest." },
+ { q: "مفتاحين وقعوا في نفس السلوت. إيه اللي بينقذ الموقف؟", qe: "Two keys landed in the same slot. What saves the day?",
+   o: ["السلسلة (`linked list`) في السلوت", "الطرد", "السيجنال", "الـ `poll`"],
+   oe: ["The chain (linked list) in the slot", "Eviction", "The signal", "poll"],
+   a: 0, w: "السلاسل (`chaining`)، والسلوتس ضعف السعة عشان السلاسل تفضل قصيرة.", we: "Chaining, and the slots are twice the capacity so the chains stay short." },
+ { q: "أنهي سيجنال بيخلّي الديمون يقفل بنضافة ويمسح ملف السوكت؟", qe: "Which signal makes the daemon shut down cleanly and delete the socket file?",
+   o: ["`SIGTERM`", "`SIGUSR1`", "`SIGHUP`", "`SIGKILL`"],
+   oe: ["SIGTERM", "SIGUSR1", "SIGHUP", "SIGKILL"],
+   a: 0, w: "`SIGTERM` و`SIGINT` بيرفعوا علم الإيقاف. و`SIGKILL` مبيتمسكش، فمفيش تنضيف.", we: "SIGTERM and SIGINT raise the stop flag. SIGKILL cannot be caught, so there is no cleanup." },
+ { q: "رد `DEL` على مفتاح مش موجود؟", qe: "What is the reply to DEL on a missing key?",
+   o: ["`OK`", "`NOTFOUND`", "`MISS`", "`ERR`"],
+   oe: ["OK", "NOTFOUND", "MISS", "ERR"],
+   a: 1, w: "`OK` لو اتمسح، و`NOTFOUND` لو مكانش موجود.", we: "OK if it was deleted, NOTFOUND if it did not exist." },
+ { q: "إيه اللي بيخلّي ثريد واحد يخدم عملاء كتير؟", qe: "What lets one thread serve many clients?",
+   o: ["`poll()`", "`fork()`", "`setsid()`", "`strdup()`"],
+   oe: ["poll()", "fork()", "setsid()", "strdup()"],
+   a: 0, w: "`poll()` بتقول مين جاهز ونخدمه بالدور.", we: "poll() tells us who is ready and we serve them in turn." }]
+};
+
+function buildQuiz(root, id) {
+  var qs = QZ[id], isFinal = id === "final", answered, score;
+  function render() {
+    root.innerHTML = ""; answered = 0; score = 0;
+    var sc = el("span", { class: "sc", text: "0/" + qs.length });
+    root.appendChild(el("h3", null, [el("span", null, [isFinal ? "الامتحان النهائي" : "اختبر نفسك", enEl(isFinal ? "Final exam" : "Test yourself")]), sc]));
+    var res = el("div", { class: "final-result", role: "status", "aria-live": "polite" });
+    qs.forEach(function (q, qi) {
+      var locked = false, btns = [];
+      var fb = el("div", { class: "fb", role: "status", "aria-live": "polite", hidden: "" });
+      var opts = el("div", { class: "opts" });
+      q.o.forEach(function (t, i) {
+        var b = el("button", { type: "button", class: "opt", html: md(t) + (q.oe ? ENL(plain(q.oe[i])) : "") });
+        btns.push(b);
+        b.addEventListener("click", function () {
+          if (locked) return; locked = true;
+          var ok = i === q.a;
+          btns.forEach(function (x) { x.setAttribute("aria-disabled", "true"); });
+          b.classList.add(ok ? "right" : "wrong");
+          if (!ok) btns[q.a].classList.add("right");
+          var pre = ok ? OK[QI++ % OK.length] : BAD[QI++ % BAD.length];
+          fb.className = "fb " + (ok ? "right" : "wrong");
+          fb.innerHTML = esc(pre) + " " + md(q.w) + (ok ? "" : " <b>الإجابة الصح:</b> " + md(q.o[q.a])) + ENL((ok ? "Correct. " : "Not quite. Correct answer: " + plain((q.oe || q.o)[q.a]) + ". ") + plain(q.we));
+          fb.hidden = false;
+          answered++; if (ok) score++;
+          sc.textContent = score + "/" + qs.length;
+          if (answered === qs.length) finish();
+        });
+        opts.appendChild(b);
+      });
+      root.appendChild(el("div", { class: "q" }, [el("p", { class: "qt" }, [(qi + 1) + ". ", el("span", { html: md(q.q) }), enEl(q.qe)]), opts, fb]));
+    });
+    root.appendChild(res);
+    function finish() {
+      if (tocLinks[root.closest(".sec").id] && !isFinal) tocLinks[root.closest(".sec").id].classList.add("done");
+      if (isFinal) {
+        var vi = score >= 8 ? 0 : score >= 6 ? 1 : score >= 4 ? 2 : 3;
+        var V = [["ولا غلطة؟ أنت كده تقدر تشرح المشروع للدكتور وتزوّد عليه. ذاكر ياسطا نجحت.", "Not a single mistake? You can now explain the project to the professor and add to it. Zaker Yasta worked."],
+          ["كويس جدًا، شوية رتوش وتبقى جاهز. ارجع للأقسام اللي غلطت فيها.", "Very good, a few touch-ups and you are ready. Go back to the sections you got wrong."],
+          ["نص نص. مش مصيبة، بس اقرا تاني وجرّب الحاجات التفاعلية بإيدك.", "So-so. Not a disaster, but read again and try the interactive parts with your own hands."],
+          ["الصراحة محتاج لفّة تانية من الأول. بس هتعدّيها، الكاش مش أصعب من التلاجة.", "Honestly you need another pass from the start. But you will get through it; a cache is not harder than a fridge."]];
+        res.innerHTML = '<div class="big-score">' + score + " / " + qs.length + "</div>" + esc(V[vi][0]) + ENL(V[vi][1]);
+        if (tocLinks.s15) tocLinks.s15.classList.add("done");
+      } else res.innerHTML = (score === qs.length ? "كلهم صح. كمّل." : "خلصت: " + score + " من " + qs.length + ".") + ENL(score === qs.length ? "All correct. Keep going." : "Done: " + score + " out of " + qs.length + ".");
+      res.appendChild(el("div", null, [btn("جرّب تاني", function () { render(); }, "")]));
+    }
+  }
+  render();
+}
+$$("[data-quiz]").forEach(function (q) { buildQuiz(q, q.getAttribute("data-quiz")); });
+
+/* ---- copy button helper ---- */
+function copyText(t, b) {
+  var done = function () { var o = b.innerHTML; setLbl(b, "اتنسخ", "Copied"); setTimeout(function () { b.innerHTML = o; }, 1200); };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, function () {});
+}
+
+/* ---- calculator (no engine needed) ---- */
+(function () {
+  var n = $("#c-n"), h = $("#c-h"), ms = $("#c-ms"), out = $("#c-out");
+  function f(x) { return Math.round(x).toLocaleString("en-US"); }
+  function upd() {
+    var N = +n.value, H = +h.value / 100, M = +ms.value, hits = Math.round(N * H), miss = N - hits;
+    $("#c-n-v").textContent = f(N); $("#c-h-v").textContent = h.value + "%"; $("#c-ms-v").textContent = M;
+    out.innerHTML = "<tr><td>الهِت" + ENL("hits") + "</td><td class='m'>" + f(hits) + "</td></tr><tr><td>الميس (رحلات للباك إند)" + ENL("misses (backend trips)") + "</td><td class='m'>" + f(miss) +
+      "</td></tr><tr><td>الوقت من غير كاش" + ENL("Time without a cache") + "</td><td class='m'>" + f(N * M) + " ms</td></tr><tr><td>الوقت بالكاش" + ENL("Time with the cache") + "</td><td class='m'>" + f(miss * M) +
+      " ms</td></tr><tr><td><b>الوقت اللي اتوفر</b> (عدد الهِت × " + M + ")" + ENL("Time saved (saved_ms = hits x " + M + ")") + "</td><td class='m'><b>" + f(hits * M) + " ms</b></td></tr>";
+  }
+  [n, h, ms].forEach(function (i) { i.addEventListener("input", upd); }); upd();
+})();
+
+/* ---- the Engine-dependent parts ---- */
+if (typeof Engine === "undefined" || !Engine.createCache || !Engine.createDaemon) {
+  $("#engine-error").hidden = false;
+  return;
+}
+
+/* simulator: slots + story for one or two policies */
+function mkSim(root, o) {
+  var pols = o.policies, cap = 3, seq = o.seq ? o.seq.slice() : null, applied = [], caches, stories, lastKey = null;
+  function reset() {
+    caches = pols.map(function (p) { return Engine.createCache(p, cap); });
+    stories = pols.map(function () { return { cls: "", html: "لسه مفيش طلبات. " + (seq ? "اضغط «اللي بعده»." : "اضغط على أي حرف.") + ENL("No requests yet. " + (seq ? "Press Next." : "Press any letter.")) }; });
+    applied = []; lastKey = null;
+  }
+  function freqOf(c, k) { var d = c.dump(); for (var i = 0; i < d.length; i++) if (d[i].key === k) return d[i].freq; return 0; }
+  function applyTo(i, key) {
+    var c = caches[i], pol = pols[i], low = c.buckets()[0], r = c.get(key);
+    if (r.hit) {
+      stories[i] = { cls: "hit", html: '<span class="badge hit">هِت</span><code>' + key + "</code> موجود في الكاش. " +
+        (pol === "lfu" ? "عدّاده بقى <b><code>x" + freqOf(c, key) + "</code></b> واتنقل لباكت أعلى." : "اتنقل لطرف الأمان لأنه لسه مستخدم دلوقتي.") +
+        ENL("HIT: " + key + " is in the cache. " + (pol === "lfu" ? "Its counter is now x" + freqOf(c, key) + " and it moved up one bucket." : "It moved to the safe end because it was just used.")) };
+      return;
+    }
+    var full = c.size === c.capacity, victim = c.victim();
+    c.set(key, "v");
+    var h = '<span class="badge miss">ميس</span><code>' + key + "</code> مش موجود. ", e = "MISS: " + key + " is not in the cache. ";
+    if (!full) { h += "فيه مكان فاضي فدخل من غير طرد."; e += "There was a free slot, so it went in with no eviction."; }
+    else if (pol === "lru") { h += "الكاش مليان، فاتطرد <b><code>" + victim + "</code></b> لأنه أقدم واحد استُخدم، ودخل <code>" + key + "</code>."; e += "The cache is full, so " + victim + " was evicted as the least recently used, and " + key + " went in."; }
+    else {
+      h += "الكاش مليان، فاتطرد <b><code>" + victim + "</code></b> لأنه أقل واحد استخدامًا (<code>x" + low.freq + "</code>)" + (low.keys.length > 1 ? " وكان فيه تعادل فاتطرد الأقدم" : "") + "، ودخل <code>" + key + "</code>.";
+      e += "The cache is full, so " + victim + " was evicted as the least frequently used (x" + low.freq + ")" + (low.keys.length > 1 ? "; there was a tie, so the oldest went" : "") + ", and " + key + " went in.";
+    }
+    stories[i] = { cls: "miss", html: h + ENL(e) };
+  }
+  function push(key) {
+    pols.forEach(function (p, i) { applyTo(i, key); });
+    applied.push(key); lastKey = key; render();
+  }
+  function replay(n) { var keys = applied.slice(0, n); reset(); keys.forEach(function (k) { pols.forEach(function (p, i) { applyTo(i, k); }); applied.push(k); lastKey = k; }); render(); }
+
+  var strip = el("div", { class: "strip", "aria-label": "الطلبات" });
+  var panels = pols.map(function (p) {
+    var slots = el("div", { class: "slots" }), story = el("div", { class: "story", "aria-live": "polite" }), stats = el("div", { class: "stats" });
+    var box = el("div", { class: "panel " + p }, [
+      el("div", { class: "ptitle", text: p === "lru" ? "LRU - Least Recently Used" : "LFU - Least Frequently Used" }), slots,
+      el("div", { class: "axis" }, [el("span", { text: "out first" }), el("span", { text: "safest" })]), story, stats]);
+    return { box: box, slots: slots, story: story, stats: stats };
+  });
+  var verdict = el("div", { class: "verdict", "aria-live": "polite" });
+  var ctl = el("div", { class: "row" });
+  if (seq) {
+    ctl.appendChild(btn("السابق", function () { if (applied.length) replay(applied.length - 1); }));
+    ctl.appendChild(btn("اللي بعده", function () { if (applied.length < seq.length) push(seq[applied.length]); }, "primary"));
+    ctl.appendChild(btn("شغّلها كلها", function () { while (applied.length < seq.length) push(seq[applied.length]); }));
+    ctl.appendChild(btn("من الأول", function () { reset(); render(); }));
+    if (o.editable) {
+      var inp = el("input", { type: "text", value: seq.join(" "), "aria-label": "تسلسل الطلبات", dir: "ltr", size: "16" });
+      ctl.appendChild(inp);
+      ctl.appendChild(btn("طبّق تسلسلي", function () {
+        var s = inp.value.trim().split(/\s+/).filter(Boolean).slice(0, 24).map(function (x) { return x.slice(0, 6); });
+        if (s.length) { seq = s; reset(); render(); }
+      }));
+    }
+  } else {
+    o.keys.forEach(function (k) { ctl.appendChild(btn("GET " + k, function () { push(k); }, "chipbtn")); });
+    ctl.appendChild(btn("من الأول", function () { reset(); render(); }));
+  }
+  root.innerHTML = "";
+  root.appendChild(el("div", { class: "wt" }, [o.title, enEl(o.titleEn)]));
+  root.appendChild(ctl); root.appendChild(strip);
+  root.appendChild(el("div", { class: "panels" }, panels.map(function (p) { return p.box; })));
+  if (pols.length > 1) root.appendChild(verdict);
+
+  function render() {
+    strip.innerHTML = "";
+    if (seq) seq.forEach(function (k, i) { strip.appendChild(el("span", { class: "rq" + (i < applied.length ? (i === applied.length - 1 ? " now" : " done") : ""), text: k })); });
+    else applied.forEach(function (k, i) { strip.appendChild(el("span", { class: "rq" + (i === applied.length - 1 ? " now" : " done"), text: k })); });
+    pols.forEach(function (p, i) {
+      var c = caches[i], d = c.dump(), s = c.stats(), P = panels[i];
+      P.slots.innerHTML = "";
+      for (var j = 0; j < cap; j++) {
+        var it = d[j], cls = "slot" + (it ? " full" : "") + (it && d.length === cap && j === 0 ? " victim" : "") + (it && it.key === lastKey ? " fresh" : "");
+        P.slots.appendChild(el("div", { class: cls }, it ? [el("span", { class: "k", text: it.key }), el("span", { class: "f", text: p === "lfu" ? "x" + it.freq : " " })] : [el("span", { class: "k", text: "...." })]));
+      }
+      P.story.className = "story " + stories[i].cls; P.story.innerHTML = stories[i].html;
+      P.stats.textContent = "hits " + s.hits + "   misses " + s.misses + "   evictions " + s.evictions;
+    });
+    if (pols.length > 1 && applied.length) {
+      var a = caches[0].stats().hits, b = caches[1].stats().hits;
+      var done = applied.length === seq.length;
+      verdict.innerHTML = "إل آر يو: <b>" + a + "</b> هِت، إل إف يو: <b>" + b + "</b> هِت. " + (a === b ? "متعادلين لحد دلوقتي." : (b > a ? "إل إف يو قدّام بـ " + (b - a) : "إل آر يو قدّام بـ " + (a - b)) + (done ? ". وده معناه إن البوليسي هي اللي فرّقت." : ".")) +
+        ENL("LRU: " + a + " hits, LFU: " + b + " hits. " + (a === b ? "Tied so far." : (b > a ? "LFU is ahead by " + (b - a) : "LRU is ahead by " + (a - b)) + (done ? ". So the policy is what made the difference." : ".")));
+      
+    } else if (pols.length > 1) verdict.innerHTML = "المقارنة هتظهر بعد أول طلب." + ENL("The comparison appears after the first request.");
+  }
+  reset(); render();
+}
+mkSim($("#w-play"), { policies: ["lru"], keys: ["A", "B", "C", "D", "E", "F"], title: "اللعبة: إل آر يو سعته 3 (الضحية بتتعلّم بالأحمر)", titleEn: "The game: an LRU cache with capacity 3 (the next victim is outlined in red)" });
+mkSim($("#w-lru"), { policies: ["lru"], seq: ["A", "A", "B", "C", "D", "A"], title: "إل آر يو على التسلسل المشهور", titleEn: "LRU on the sequence A A B C D A" });
+mkSim($("#w-both"), { policies: ["lru", "lfu"], seq: ["A", "A", "B", "C", "D", "A"], editable: true, title: "إل آر يو وإل إف يو جنب بعض على نفس التسلسل", titleEn: "LRU and LFU side by side on the same sequence" });
+
+/* animated buckets (LFU, capacity 6) */
+(function () {
+  var root = $("#w-buckets"), cache, wl, prev, evts, info = el("div", { class: "story", "aria-live": "polite" }), view = el("div", { class: "bk-wrap" });
+  function reset() { cache = Engine.createCache("lfu", 6); wl = Engine.createWorkload("zipf", 8); prev = {}; evts = []; cache.onEvent(function (t, k) { evts.push(t + " " + k); }); info.innerHTML = "الكاش فاضي. اضغط على أي حرف." + ENL("The cache is empty. Press any letter."); draw([]); }
+  function key(n) { return String.fromCharCode(65 + n); }
+  function req(k) { evts = []; var r = cache.get(k); if (!r.hit) cache.set(k, "v"); }
+  function act(ks) { evts = []; var all = []; ks.forEach(function (k) { req(k); all = all.concat(evts); evts = []; }); info.innerHTML = ""; info.appendChild(el("span", { class: "mono", dir: "ltr", text: all.slice(-6).join("  >  ") })); draw(ks); }
+  function draw(ks) {
+    var bk = cache.buckets(), cur = {};
+    view.innerHTML = "";
+    view.appendChild(el("div", { class: "bk-low", text: "lowest ->" }));
+    bk.forEach(function (b, bi) {
+      var chips = b.keys.map(function (k, ki) {
+        cur[k] = b.freq;
+        return el("span", { class: "chip" + (bi === 0 && ki === 0 ? " victim" : "") + (prev[k] !== b.freq ? " fresh" : ""), text: k });
+      });
+      if (bi) view.appendChild(el("div", { class: "arrow", text: "<->" }));
+      view.appendChild(el("div", { class: "bk" }, [el("b", { text: "used x" + b.freq }), el("div", { class: "chips" }, chips), el("small", { text: "oldest -> newest" })]));
+    });
+    if (!bk.length) view.appendChild(el("div", { class: "bk-low", text: "(empty)" }));
+    prev = cur;
+  }
+  var ctl = el("div", { class: "row" });
+  "ABCDEFGH".split("").forEach(function (k) { ctl.appendChild(btn("GET " + k, function () { act([k]); }, "chipbtn")); });
+  ctl.appendChild(btn("+1 طلب (توزيع زيبف)", function () { act([key(wl.next())]); }));
+  ctl.appendChild(btn("+10 طلبات", function () { var a = []; for (var i = 0; i < 10; i++) a.push(key(wl.next())); act(a); }));
+  ctl.appendChild(btn("من الأول", reset));
+  root.appendChild(el("div", { class: "wt" }, ["إل إف يو بسعة 6: الأدراج اللي بتتحرك", enEl("LFU with capacity 6: the drawers in motion")]));
+  root.appendChild(ctl); root.appendChild(view); root.appendChild(info);
+  root.appendChild(el("p", { class: "stats", html: "الضحية (الإطار الأحمر) = أقدم مفتاح في أقل باكت. المفتاح اللي اتحرك بيومض." + ENL("The victim (red frame) = the oldest key in the lowest bucket. The key that just moved blinks.") }));
+  reset();
+})();
+
+/* hash table demo */
+(function () {
+  var root = $("#w-hash"), capSel = el("select", { "aria-label": "capacity" }, [el("option", { value: "4", text: "capacity 4 (8 slots)" }), el("option", { value: "8", text: "capacity 8 (16 slots)" })]);
+  var inp = el("input", { type: "text", value: "key7", dir: "ltr", "aria-label": "المفتاح", maxlength: "64", autocomplete: "off", spellcheck: "false", autocapitalize: "none" });
+  var trace = el("pre", { class: "trace", dir: "ltr" }), table = el("div", { class: "hashgrid" }), info = el("div", { class: "stats" });
+  var chains = [];
+  function n() { return 2 * +capSel.value; }
+  function clear() { chains = []; for (var i = 0; i < n(); i++) chains.push([]); draw(); }
+  function add(k) { if (!k) return; var s = Engine.djb2(k, n()); if (chains[s].indexOf(k) < 0) chains[s].unshift(k); }
+  function draw() {
+    var k = inp.value.trim().split(/\s/)[0] || "", N = n(), cur = k ? Engine.djb2(k, N) : -1, M = 0xFFFFFFFFFFFFFFFFn;
+    var h = 5381n, t = "h = 5381\n", i, ch;
+    for (i = 0; i < k.length; i++) {
+      ch = BigInt(k.charCodeAt(i) & 0xFF); var nh = (h * 33n + ch) & M;
+      if (i < 5) t += "'" + k.charAt(i) + "' (" + ch + "):  h = " + h + " * 33 + " + ch + " = " + nh + "\n"; else if (i === 5) t += "... (remaining characters work the same way)\n";
+      h = nh;
+    }
+    t += k ? "\nh % " + N + " = " + (h % BigInt(N)) + "   ->   slot " + cur : "type a key...";
+    trace.textContent = t;
+    table.innerHTML = ""; var coll = 0;
+    chains.forEach(function (c, ix) {
+      var row = el("div", { class: "slotrow" + (ix === cur ? " hl" : "") + (c.length ? "" : " empty") }, [el("span", { class: "ix", text: "[" + ix + "]" })]);
+      if (!c.length) row.appendChild(el("span", { class: "ix", text: "." }));
+      c.forEach(function (x, j) { if (j) { coll++; row.appendChild(el("span", { class: "ix", text: "->" })); } row.appendChild(el("span", { class: "ch" + (j ? " col" : ""), text: x })); });
+      table.appendChild(row);
+    });
+    info.innerHTML = "الكولّيجنز (مفاتيح اتربطت بعد الأول في السلسلة): " + coll + ENL("Collisions (keys chained after the first one): " + coll);
+  }
+  inp.addEventListener("input", draw); capSel.addEventListener("change", clear);
+  root.appendChild(el("div", { class: "wt" }, ["اكتب مفتاح وشوف السلوت بتاعه", enEl("Type a key and see its slot")]));
+  root.appendChild(el("div", { class: "row" }, [inp, capSel, btn("ضيفه للجدول", function () { add(inp.value.trim().split(/\s/)[0]); draw(); }, "primary"),
+    btn("ضيف 12 مفتاح جاهزين", function () { for (var i = 0; i < 12; i++) add("key" + i); draw(); }), btn("فضّي", clear)]));
+  root.appendChild(trace); root.appendChild(table); root.appendChild(info); clear();
+})();
+
+/* daemon: fork / setsid steps */
+(function () {
+  var root = $("#w-daemon"), S = [
+    ["1. البداية", "كتبت <code>bin/cached --daemon --log f.log</code>. فيه بروسس واحدة، متوصّلة بالتيرمنال.", "You typed bin/cached --daemon --log f.log. There is one process, attached to the terminal.",
+      [[["<code>cached</code>"], "4100", ["<code>pts/0</code> (متوصّل)", "pts/0 (attached)"], ["شغال في الفورجراوند", "Running in the foreground"]]]],
+    ["2. فورك", "النظام بيعمل نسخة طبق الأصل. دلوقتي فيه اتنين: الأب (<code>fork()</code> بترجعله <code>pid > 0</code>) والابن (بترجعله <code>0</code>).", "The system makes an exact copy. Now there are two: the parent (fork() returns pid > 0 to it) and the child (it gets 0).",
+      [[["<code>cached</code> (الأب)", "cached (parent)"], "4100", ["<code>pts/0</code>"], ["هيخرج", "Will exit"]], [["<code>cached</code> (الابن)", "cached (child)"], "4101", ["<code>pts/0</code>"], ["هيكمل", "Will continue"]]]],
+    ["3. الأب يخرج", "الأب بيعمل <code>_exit(0)</code> فورًا من غير كلين أب. الشيل يشوف إن الأمر خلص ويرجّعلك البرومبت.", "The parent calls _exit(0) at once with no cleanup. The shell sees the command finished and gives you the prompt back.",
+      [[["<code>cached</code> (الابن)", "cached (child)"], "4101", ["<code>pts/0</code> (لسه)", "pts/0 (still)"], ["يتيم بيتبناه <code>init</code>", "An orphan adopted by init"]]]],
+    ["4. سيت إس آي دي", "الابن بيعمل <code>setsid()</code> فيبدأ سيشن جديدة ويبقى قائدها. من هنا مفيش تيرمنال متحكم: <code>Ctrl-C</code> وقفل التيرمنال مبيوصلولوش.", "The child calls setsid(), starts a new session and becomes its leader. From here there is no controlling terminal: Ctrl-C and closing the terminal cannot reach it.",
+      [[["<code>cached</code>"], "4101", ["لا يوجد", "None"], ["قائد سيشن جديدة", "Leader of a new session"]]]],
+    ["5. تحويل الإدخال والإخراج", "<code>stdin</code> و <code>stdout</code> و <code>stderr</code> بتتوجّه لـ <code>/dev/null</code> بـ <code>dup2</code>. أي <code>printf</code> هيتبلع، وعشان كده فيه <code>--log</code>. وبعدها اللوب الرئيسية (<code>poll</code>) تبدأ.", "stdin, stdout and stderr are redirected to /dev/null with dup2. Any printf is swallowed, which is why --log exists. Then the main loop (poll) starts.",
+      [[["<code>cached</code>"], "4101", ["لا يوجد", "None"], ["ديمون شغال (والإدخال والإخراج رايحين <code>/dev/null</code>)", "A running daemon (its stdio points to /dev/null)"]]]]];
+  var row = el("div", { class: "steps" }), body = el("div", { class: "story" }), tbl = el("div", { class: "tbl" });
+  function cell(c) { return "<td>" + (typeof c === "string" ? c : c[0] + (c[1] ? ENL(c[1]) : "")) + "</td>"; }
+  function show(i) {
+    $$("button", row).forEach(function (b, j) { b.setAttribute("aria-pressed", j === i ? "true" : "false"); });
+    body.innerHTML = S[i][1] + ENL(S[i][2]);
+    tbl.innerHTML = "<table><thead><tr><th>البروسس" + ENL("Process") + "</th><th>رقم البروسس (مثال)" + ENL("PID (example)") + "</th><th>التيرمنال" + ENL("Terminal") + "</th><th>الحالة" + ENL("State") + "</th></tr></thead><tbody>" +
+      S[i][3].map(function (r) { return "<tr>" + r.map(cell).join("") + "</tr>"; }).join("") + "</tbody></table>";
+    
+  }
+  S.forEach(function (s, i) { var b = btn(s[0], function () { show(i); }); b.setAttribute("aria-pressed", "false"); row.appendChild(b); });
+  root.appendChild(el("div", { class: "wt" }, ["الديمونايز خطوة بخطوة", enEl("daemonize() step by step")])); root.appendChild(row); root.appendChild(body); root.appendChild(tbl); show(0);
+})();
+
+/* signals */
+(function () {
+  var root = $("#w-signals"), out = el("div", { class: "term", style: "height:150px" }), row = el("div", { class: "row" }), exp = el("div", { class: "story", "aria-live": "polite" });
+  var R = { SIGTERM: ["r-ok", "on_stop_signal() -> server_stop() -> stop = 1. The loop exits, the socket file is removed, clean exit.",
+      "السيجنال بيرفع علم <code>stop = 1</code>. اللوب تخرج، ملف السوكت يتمسح، وخروج نضيف.", "The signal raises the stop = 1 flag. The loop exits, the socket file is removed, and the exit is clean."],
+    SIGINT: ["r-ok", "Same as SIGTERM (Ctrl-C when running in the foreground).",
+      "زي <code>SIGTERM</code> بالظبط (<code>Ctrl-C</code> لما بيبقى فورجراوند).", "Exactly like SIGTERM (Ctrl-C when running in the foreground)."],
+    SIGUSR1: ["r-hit", "on_stats_signal() -> log_stats = 1. The loop writes a stats line to the log and keeps working.",
+      "اللوب بتكتب سطر ستاتس في اللوج وتكمّل شغل.", "The loop writes a stats line to the log and keeps working."],
+    SIGHUP: ["r-miss", "SIG_IGN: ignored. Closing the terminal does not kill the daemon.",
+      "متتجاهل. قفل التيرمنال مبيقتلش الديمون.", "It is ignored. Closing the terminal does not kill the daemon."],
+    SIGKILL: ["r-err", "Cannot be caught or ignored. The daemon dies at once with no cleanup and the socket file stays behind.",
+      "مبيتمسكش ولا بيتتجاهل. الديمون يموت فورًا من غير كلين أب وملف السوكت يفضل متبقي.", "It cannot be caught or ignored. The daemon dies at once with no cleanup and the socket file stays behind."] };
+  Object.keys(R).forEach(function (s) {
+    row.appendChild(btn("kill -" + s.slice(3), function () {
+      out.appendChild(el("div", { class: "cmd", text: "$ kill -" + s.slice(3) + " $(pgrep cached)" }));
+      out.appendChild(el("div", { class: R[s][0], text: R[s][1] })); out.scrollTop = out.scrollHeight;
+      exp.innerHTML = "<code>" + s + "</code>: " + R[s][2] + ENL(s + ": " + R[s][3]);
+    }, "chipbtn"));
+  });
+  root.appendChild(el("div", { class: "wt" }, ["ابعت سيجنال للديمون", enEl("Send a signal to the daemon")])); root.appendChild(row); root.appendChild(out); root.appendChild(exp);
+})();
+
+/* poll() */
+(function () {
+  var root = $("#w-poll"), d = Engine.createDaemon("lru", 3), out = el("div", { class: "term", style: "height:230px" }), grid = el("div", { class: "cl-grid" });
+  var C = [{ n: "listen_fd (slot 0)", t: "حد جديد بيتصل" + ENL("A new client is connecting") }, { n: "client 1", t: "<code>GET key1</code>", c: "GET key1" }, { n: "client 2", t: "<code>SET name ammar</code>", c: "SET name ammar" }, { n: "client 3", t: "<code>STATS</code>", c: "STATS" }], boxes = [];
+  function log(c, t) { out.appendChild(el("div", { class: c || "r-plain", text: t })); out.scrollTop = out.scrollHeight; }
+  C.forEach(function (c, i) {
+    var cb = el("input", { type: "checkbox", id: "pc" + i }); boxes.push(cb);
+    var card = el("div", { class: "cli" }, [el("b", { text: c.n }), el("label", { for: "pc" + i }, [cb, el("span", { html: c.t })])]);
+    cb.addEventListener("change", function () { card.classList.toggle("ready", cb.checked); }); card._cb = cb; grid.appendChild(card);
+  });
+  root.appendChild(el("div", { class: "wt" }, ["حاكي لوب السيرفر: علّم مين عنده كلام وبعدين اضغط بول", enEl("Simulate the server loop: mark who has something to say, then press poll()")]));
+  root.appendChild(grid);
+  root.appendChild(el("div", { class: "row" }, [btn("poll()", function () {
+    var ready = boxes.filter(function (b) { return b.checked; }).length;
+    if (!ready) { log("dim", "poll() timed out after 500ms with nobody ready: ready = 0 -> continue (check the stop flag, poll again)"); return; }
+    log("cmd", "poll() returned ready = " + ready);
+    boxes.forEach(function (b, i) {
+      if (!b.checked) return;
+      if (i === 0) log("r-ok", "fds[0] listen_fd is ready -> accept_client(): a new client connected");
+      else { log("cmd", "fds[" + i + "] -> client_read(): " + C[i].c); log("r-hit", "   reply: " + d.handle(C[i].c)); }
+      b.checked = false; b.parentNode.parentNode.classList.remove("ready");
+    });
+  }, "primary"), btn("امسح اللوج", function () { out.innerHTML = ""; })]));
+  root.appendChild(out);
+})();
+
+/* protocol terminal */
+(function () {
+  var root = $("#w-term"), d, pol = "lru", hist = [], hi = 0;
+  var out = el("div", { class: "term", "aria-live": "polite" }), inp = el("input", { type: "text", "aria-label": "اكتب أمر", dir: "ltr", autocomplete: "off", spellcheck: "false", autocapitalize: "none", placeholder: "GET key1" });
+  var sel = el("select", { "aria-label": "policy" }, [el("option", { value: "lru", text: "LRU, capacity 3" }), el("option", { value: "lfu", text: "LFU, capacity 3" })]);
+  function print(c, t) { out.appendChild(el("div", { class: c, text: t })); out.scrollTop = out.scrollHeight; }
+  function reset() { d = Engine.createDaemon(pol, 3); out.innerHTML = ""; print("dim", "# daemon " + pol.toUpperCase() + " capacity 3 - type a command and press Enter"); }
+  function run(line) {
+    print("cmd", "> " + line);
+    var r = d.handle(line), c = /^HIT/.test(r) ? "r-hit" : /^MISS/.test(r) ? "r-miss" : /^OK/.test(r) ? "r-ok" : /^ERR/.test(r) ? "r-err" : "r-plain";
+    print(c, r === "" ? "(empty reply)" : r);
+  }
+  inp.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { var v = inp.value; if (v.trim() === "" && v === "") { } run(v); hist.push(v); hi = hist.length; inp.value = ""; }
+    else if (e.key === "ArrowUp" && hi > 0) { inp.value = hist[--hi]; e.preventDefault(); }
+    else if (e.key === "ArrowDown") { hi = Math.min(hi + 1, hist.length); inp.value = hist[hi] || ""; e.preventDefault(); }
+  });
+  sel.addEventListener("change", function () { pol = sel.value; reset(); });
+  var good = ["SET name ammar", "GET name", "GET other", "SET a 1", "SET b 2", "SET c 3", "STATS", "DUMP", "DEL name", "get   NAME", "SUBSCRIBE"], bad = ["GET", "SET x", "FOO bar", "GET a b", "STATS now", "DEL", "   "];
+  var long = "SET " + new Array(66).join("k") + " v";
+  var chips = el("div", { class: "row" }, good.map(function (c) { return btn(c, function () { run(c); inp.focus(); }, "chipbtn"); })
+    .concat(bad.map(function (c) { return btn(c.trim() ? c : "(سطر فاضي)", function () { run(c); }, "chipbtn bad"); }), [btn("مفتاح طويل (65 حرف)", function () { run(long); }, "chipbtn bad")]));
+  root.appendChild(el("div", { class: "wt" }, ["تيرمنال تجريبي", sel, enEl("Practice terminal")]));
+  root.appendChild(chips); root.appendChild(out);
+  root.appendChild(el("div", { class: "prompt" }, [el("span", { text: ">" }), inp])); reset();
+})();
+
+/* EVT stream */
+(function () {
+  var root = $("#w-evt"), d, pol = "lru", wl, timer = null, out = el("div", { class: "term", "aria-live": "off" });
+  var sel = el("select", { "aria-label": "السياسة" }, [el("option", { value: "lru", text: "LRU, capacity 4" }), el("option", { value: "lfu", text: "LFU, capacity 4" })]);
+  function line(c, t) { out.appendChild(el("div", { class: c, text: t })); while (out.childNodes.length > 150) out.removeChild(out.firstChild); out.scrollTop = out.scrollHeight; }
+  function reset() { d = Engine.createDaemon(pol, 4); wl = Engine.createWorkload("zipf", 10); d.subscribe(function (l) { line("e-" + l.split(" ")[1], l); }); out.innerHTML = ""; line("dim", "# after SUBSCRIBE every event reaches you as one EVT line"); }
+  function run(cmd) { line("dim", "> " + cmd); var r = d.handle(cmd); line("dim", "< " + r); }
+  var row = el("div", { class: "row" });
+  for (var i = 1; i <= 6; i++) (function (k) { row.appendChild(btn("GET key" + k, function () { run("GET key" + k); }, "chipbtn")); })(i);
+  row.appendChild(btn("SET key1 hi", function () { run("SET key1 hi"); }, "chipbtn"));
+  row.appendChild(btn("DEL key1", function () { run("DEL key1"); }, "chipbtn"));
+  row.appendChild(btn2("طلب تراففيك واحد", "one traffic request (zipf)", function () { run("GET key" + wl.next()); }));
+  var auto = btn2("تشغيل تلقائي", "Auto run", function () {
+    if (timer) { clearInterval(timer); timer = null; setLbl(auto, "تشغيل تلقائي", "Auto run"); return; }
+    timer = setInterval(function () { run("GET key" + wl.next()); }, 700); setLbl(auto, "إيقاف", "Stop");
+  });
+  row.appendChild(auto); row.appendChild(btn2("امسح", "Clear", function () { out.innerHTML = ""; }));
+  sel.addEventListener("change", function () { pol = sel.value; reset(); });
+  root.appendChild(el("div", { class: "wt" }, ["الإيڤنتس لايف", sel, enEl("Live EVT stream")])); root.appendChild(row); root.appendChild(out); reset();
+})();
+
+/* TUI emulator (created when first visible) */
+(function () {
+  var root = $("#w-tui");
+  if (typeof Engine.createViewer !== "function") { root.appendChild(el("p", { class: "tldr warn" }, ["الفيوير مش موجود في الإنجن المبني.", enEl("The viewer is missing from the built Engine.")])); return; }
+  var st = document.createElement("style"); st.textContent = Engine.viewerCSS || ""; document.head.appendChild(st);
+  var pre = el("pre", { "aria-label": "شاشة الفيوير، اضغط عليها عشان تتحكم بالكيبورد" }), keys = el("div", { class: "keybtns" }), rates = el("div", { class: "stats", "aria-live": "off" });
+  var rAr = el("span", { dir: "rtl", style: "display:block;text-align:start;font-family:var(--font-body)", text: "نسبة الهِت: ..." }), rEn = enEl("hit rate: ..."); rates.appendChild(rAr); rates.appendChild(rEn);
+  var KAR = { "run / stop": "تشغيل / إيقاف", "step": "خطوة", "slow": "بطيء", "faster": "أسرع", "slower": "أبطأ", "uniform": "منتظم", "zipf": "زيبف", "scan": "مسح", "shift": "إزاحة", "fewer keys": "مفاتيح أقل", "more keys": "مفاتيح أكتر", "reset": "ريسيت", "target": "الهدف", "LRU/LFU": "إل آر يو / إل إف يو", "cmd": "أمر", "Enter": "إدخال", "Esc": "هروب", "help": "مساعدة" };
+  var v = null;
+  root.appendChild(el("div", { class: "wt" }, ["الفيوير جوه المتصفح", enEl("bin/viewer inside the browser")])); root.appendChild(el("div", { class: "tui-host" }, [pre, rates, keys]));
+  function init() {
+    if (v) return;
+    v = Engine.createViewer(pre, { onSample: function (a, b) { rAr.innerHTML = "نسبة الهِت: إل آر يو <bdi dir=\"ltr\">" + a.toFixed(1) + "%</bdi> | إل إف يو <bdi dir=\"ltr\">" + b.toFixed(1) + "%</bdi>"; rEn.textContent = "hit rate: LRU " + a.toFixed(1) + "%  |  LFU " + b.toFixed(1) + "%"; } });
+    v.buttons().forEach(function (b) {
+      var x = el("button", { type: "button", onclick: function () { v.key(b.key); } }, [el("span", { class: "ar", text: KAR[b.label] || b.label }), el("span", { class: "en", text: b.label })]);
+      x.addEventListener("mousedown", function (e) { e.preventDefault(); }); keys.appendChild(x);
+    });
+  }
+  if ("IntersectionObserver" in window) { var io = new IntersectionObserver(function (es) { if (es[0].isIntersecting) { init(); io.disconnect(); } }, { rootMargin: "200px" }); io.observe(root); } else init();
+})();
+
+/* annotated code */
+(function () {
+  var root = $("#w-code"), T = [
+  { id: "touch()", src:
+"/* An entry was just used. THIS is where LRU and LFU differ. */\nstatic void touch(Cache *c, Entry *e)\n{\n    Bucket *old = e->bucket;\n    Bucket *dest = old;                              /* LRU: stay in the same bucket ... */\n    if (c->policy == LFU) {\n        dest = bucket_after(c, old, old->freq + 1);  /* LFU: move up one bucket */\n        if (!dest)\n            return;                                  /* out of memory: skip the count */\n    }\n    entry_unlink(e);\n    bucket_push(dest, e);                            /* ... at the newest end */\n    if (dest != old)\n        bucket_drop_if_empty(c, old);\n}",
+    notes: [["Bucket *dest = old;", "`dest` هو الباكت اللي المفتاح هيروحله بعد الاستخدام. الافتراضي نفس مكانه، وده سلوك إل آر يو.", "dest is the bucket the key goes to after a use. The default is its own place, which is LRU behaviour."], ["if (c->policy == LFU)", "السطر اللي بيفرّق السياستين: لو إل إف يو، الوجهة هي الباكت رقمه `freq + 1` (بيتعمل لو مش موجود).", "The line that separates the two policies: for LFU the destination is the bucket numbered freq + 1 (created if it does not exist)."], ["entry_unlink(e);", "شيل المفتاح من مكانه الحالي. تعديل كام بوينتر، من غير بحث.", "Take the key out of its current place. A few pointer updates, no search."], ["bucket_push(dest, e);", "وحطه في طرف الأحدث في الوجهة، فالأقدم يفضل أول واحد يتطرد.", "And put it at the newest end of the destination, so the oldest stays the first to be evicted."], ["bucket_drop_if_empty(c, old);", "لو الباكت القديم فضي بيتشال، عشان `lowest` يفضل دايمًا بيشاور على أقل باكت فيه مفاتيح.", "If the old bucket is empty it is removed, so lowest always points at the lowest bucket that still has keys."]] },
+  { id: "cache_set()", src:
+"int cache_set(Cache *c, const char *key, const char *value)\n{\n    char *new_value = strdup(value);\n    if (!new_value)\n        return -1;\n\n    Entry *e = find(c, key);\n    if (e) {                                        /* update */\n        free(e->value);\n        e->value = new_value;\n        touch(c, e);\n        return 0;\n    }\n\n    if (c->size == c->capacity) {                   /* full: evict the victim */\n        destroy_entry(c, c->lowest->oldest);\n        c->evictions++;\n    }\n\n    Bucket *first = bucket_after(c, NULL, 1);       /* a new key has been used once */\n    e = calloc(1, sizeof *e);\n    if (e)\n        e->key = strdup(key);\n    if (!first || !e || !e->key) {\n        if (e) free(e->key);\n        free(e);\n        free(new_value);\n        if (first) bucket_drop_if_empty(c, first);  /* only removes it if we just made it */\n        return -1;\n    }\n    e->value = new_value;\n    bucket_push(first, e);\n    size_t i = slot_of(c, key);\n    e->chain = c->slots[i];\n    c->slots[i] = e;\n    c->size++;\n    return 0;\n}",
+    notes: [["Entry *e = find(c, key);", "الأول: المفتاح موجود؟ `find` بتدخل الهاش تيبل (السلوت ثم السلسلة).", "First: does the key exist? find goes into the hash table (the slot, then the chain)."], ["/* update */", "لو موجود: بنبدّل القيمة ونعمل `touch` وخلاص. مفيش طرد أبدًا في التحديث.", "If it exists: we swap the value and call touch, that is all. There is never an eviction on an update."], ["if (c->size == c->capacity)", "مفتاح جديد على كاش فل: لازم نفضّي مكان قبل ما ندخل.", "A new key on a full cache: we must free a place before we insert."], ["destroy_entry(c, c->lowest->oldest);", "الضحية = `lowest.oldest`. بتتشال من الهاش تيبل والباكت والذاكرة.", "The victim = lowest.oldest. It is removed from the hash table, the bucket and memory."], ["bucket_after(c, NULL, 1);", "المفتاح الجديد بيبدأ في الباكت رقم 1 (اتستخدم مرة واحدة).", "A new key starts in bucket number 1 (used once)."], ["e->chain = c->slots[i];", "وبيتحط في الهاش تيبل في أول سلسلة السلوت.", "And it is put in the hash table at the head of the slot's chain."]] },
+  { id: "apply_event()", src:
+"static void apply_event(Panel *p, const char *type, const char *key)\n{\n    const Slot *slot = find_slot(p, key);\n    int lfu = is_lfu(p);\n\n    if (strcmp(type, \"hit\") == 0) {\n        log_add(p, C_HIT, \"HIT     %s\", key);\n        flow_start(p, C_HIT, \"GET %s: HIT - found in the cache, no backend trip\", key);\n        if (lfu && slot) flow_add(p, C_HIT, \"its use count goes x%u -> x%u\", slot->freq, slot->freq + 1);\n        else if (!lfu)   flow_add(p, C_HIT, \"it moves to the safe end (just used)\");\n        highlight(p, key, C_HIT);\n    } else if (strcmp(type, \"miss\") == 0) {\n        log_add(p, C_MISS, \"MISS    %s\", key);\n        flow_start(p, C_MISS, \"GET %s: MISS - not cached, asking the backend (+%d ms)\", key, BACKEND_MS);\n        p->pending = 1;\n    } else if (strcmp(type, \"evict\") == 0) {\n        log_add(p, C_EVICT, \"EVICT   %s\", key);\n        if (!p->pending)\n            flow_start(p, C_EVICT, \"SET: the cache is full\");\n        if (lfu) flow_add(p, C_EVICT, \"full -> evict %s: fewest uses (x%u)\", key, slot ? slot->freq : 0);\n        else     flow_add(p, C_EVICT, \"full -> evict %s: least recently used\", key);\n        highlight(p, key, C_EVICT);\n        p->pending = 2;\n    }\n    /* ... the \"insert\", \"update\" and \"delete\" branches are omitted here: same shape ... */\n}",
+    notes: [["static void apply_event", "الفيوير بيستقبل أسطر `EVT` ويحوّل كل واحد لجملة مفهومة. `type` هو نوع الإيڤنت.", "The viewer receives EVT lines and turns each into a readable sentence. type is the kind of event."], ["if (lfu && slot)", "السلوتس لسه بتوصف الكاش قبل الإيڤنت، فنقدر نقول `x3 -> x4`.", "The slots still describe the cache before the event, so we can say \"x3 -> x4\"."], ["p->pending = 1;", "علم: ده ميس وفاضل ليه `evict` أو `insert` هيجي بعده.", "A flag: this is a miss and an evict or insert will follow it."], ["if (!p->pending)", "لو مفيش ميس قبله (يعني `SET` مباشر) نبدأ قصة جديدة، وإلا نكمّل نفس القصة.", "If there was no miss before it (a direct SET) we start a new story, otherwise we continue the same story."], ["p->pending = 2;", "حصل طرد، فالإدخال اللي جاي هيقول إنه دخل في سلوت `freed` مش `empty`.", "An eviction happened, so the insert that follows will say it went into a freed slot, not an empty one."]] },
+  { id: "server_run()", src:
+"int server_run(Server *s)\n{\n    while (!s->stop) {\n        /* ... the log_stats handling is omitted here ... */\n\n        /* Slot 0 is the listening socket; the rest are connected clients. */\n        struct pollfd fds[MAX_CLIENTS + 1];\n        int owner[MAX_CLIENTS + 1];               /* which client each pollfd belongs to */\n        int nfds = 0;\n        fds[nfds] = (struct pollfd){ .fd = s->listen_fd, .events = POLLIN };\n        owner[nfds++] = -1;\n        for (int i = 0; i < MAX_CLIENTS; i++) {\n            if (s->clients[i].fd >= 0) {\n                fds[nfds] = (struct pollfd){ .fd = s->clients[i].fd, .events = POLLIN };\n                owner[nfds++] = i;\n            }\n        }\n\n        /* Wake up at least twice a second so we notice server_stop(). */\n        int ready = poll(fds, (nfds_t)nfds, 500);\n        if (ready <= 0)\n            continue;                              /* timeout or signal: loop and re-check flags */\n\n        for (int k = 0; k < nfds; k++) {\n            if (!fds[k].revents)\n                continue;\n            if (owner[k] < 0)\n                accept_client(s);\n            else if (s->clients[owner[k]].fd == fds[k].fd)   /* skip if closed meanwhile */\n                client_read(s, &s->clients[owner[k]]);\n        }\n    }\n    return 0;\n}",
+    notes: [["while (!s->stop)", "اللوب بتكمّل لحد ما معالج السيجنال يرفع `stop` (`SIGTERM` أو `SIGINT`).", "The loop continues until the signal handler raises stop (SIGTERM or SIGINT)."], ["fds[nfds] = (struct pollfd){ .fd = s->listen_fd", "السلوت 0 دايمًا سوكت الاستماع: بنستنى حد يتصل.", "Slot 0 is always the listening socket: we wait for someone to connect."], ["if (s->clients[i].fd >= 0) {", "وبعده كل عميل متصّل بيتضاف لمصفوفة `poll` في كل لفة.", "After it, every connected client is added to the poll array on each lap."], ["int ready = poll(fds", "هنا الثريد بينام لحد ما حد يبقى جاهز أو 500 ميلي ثانية تعدّي.", "Here the thread sleeps until someone is ready or 500 ms pass."], ["accept_client(s);", "سوكت الاستماع جاهز = عميل جديد. وفي الحالة التانية `client_read` بتقرا سطر وترد عليه.", "The listening socket is ready = a new client. In the other case client_read reads a line and answers it."]] }
+  ];
+  var tabs = el("div", { class: "tabs", role: "tablist" }), host = el("div");
+  function esc2(s) { return esc(s).replace(/(\/\*.*?\*\/)/g, '<span class="cm">$1</span>'); }
+  function show(ti) {
+    var t = T[ti], lines = t.src.split("\n"), at = {};
+    t.notes.forEach(function (n, ni) { for (var i = 0; i < lines.length; i++) if (lines[i].indexOf(n[0]) >= 0) { at[i] = ni; break; } });
+    var code = el("pre", { class: "code", dir: "ltr", tabindex: "0" }), list = el("ol", { class: "notes" });
+    function sel(ni) { $$(".cl", code).forEach(function (l) { l.classList.toggle("on", +l.getAttribute("data-n") === ni); }); $$("li", list).forEach(function (l, j) { l.classList.toggle("on", j === ni); }); }
+    lines.forEach(function (ln, i) {
+      var h = esc2(ln) + (at[i] !== undefined ? '<span class="nb" data-n="' + at[i] + '">' + (at[i] + 1) + "</span>" : "");
+      var s = el("span", { class: "cl", html: h || " " }); if (at[i] !== undefined) { s.setAttribute("data-n", at[i]); s.addEventListener("click", function () { sel(at[i]); }); }
+      code.appendChild(s);
+    });
+    t.notes.forEach(function (n, ni) { var li = el("li", { tabindex: "0" }, [el("span", { class: "n", text: ni + 1 }), el("span", { html: md(n[1]) + ENL(plain(n[2])) })]); li.addEventListener("click", function () { sel(ni); }); li.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); sel(ni); } }); list.appendChild(li); });
+    host.innerHTML = ""; host.appendChild(code); host.appendChild(list);
+    $$("button", tabs).forEach(function (b, j) { b.setAttribute("aria-selected", j === ti ? "true" : "false"); });
+  }
+  T.forEach(function (t, i) { tabs.appendChild(el("button", { type: "button", role: "tab", text: t.id, onclick: function () { show(i); } })); });
+  root.appendChild(tabs); root.appendChild(host); show(0);
+})();
+
+/* build and run */
+(function () {
+  var root = $("#w-build"), G = [
+    ["ابنِ", "Build", [["make", "# builds bin/cached bin/cachectl bin/loadgen bin/viewer", "بيبني البرامج الأربعة اللي في `bin/`."]]],
+    ["الديمو (أسرع طريقة تشوف كل حاجة)", "The demo (the fastest way to see everything)", [["make demo", "# LRU and LFU side by side, same traffic, live viewer (h = help, q = quit)", "إل آر يو وإل إف يو جنب بعض، نفس التراففيك، وفيوير لايف (`h` مساعدة و`q` خروج)."], ["sh scripts/demo.sh scan", "# another pattern: scan (LRU gets zero)", "نمط تاني: `scan` (إل آر يو بيجيب صفر)."], ["sh scripts/demo.sh shift 24", "# shift, with capacity 24", "النمط `shift` والكاباسيتي 24."]]],
+    ["شغّل الديمون", "Run the daemon", [["bin/cached --policy lru --capacity 5 --socket /tmp/cached.sock", "# foreground. Ctrl-C shuts it down cleanly", "في الفورجراوند. `Ctrl-C` بيقفله بنضافة."], ["bin/cached --policy lfu --capacity 5 --daemon --log /tmp/cached.log", "# a real background daemon, the log goes to a file", "ديمون حقيقي في الخلفية، واللوج في ملف."]]],
+    ["كلّمه بالأداة `cachectl`", "Talk to it with cachectl", [["bin/cachectl set name ammar", "OK"], ["bin/cachectl get name", "HIT ammar"], ["bin/cachectl get other", "MISS value-of-other"], ["bin/cachectl stats", "hits=1 misses=1 evictions=0 size=2/5 policy=lru saved_ms=50"], ["bin/cachectl dump", "# the cache keys, the next victim first", "مفاتيح الكاش، الضحية الجاية أول واحد."], ["kill -USR1 $(pgrep cached)", "# writes a stats line to the log", "بيكتب سطر الإحصائيات في اللوج."], ["kill -TERM $(pgrep cached)", "# clean shutdown", "قفل نضيف."]]],
+    ["الاختبارات", "Tests", [["make test", "# unit tests with AddressSanitizer", "اختبارات الوحدات مع `AddressSanitizer`."], ["make leakcheck", "# the same tests under leaks (macOS)", "نفس الاختبارات تحت أداة `leaks` (على ماك)."], ["make integration", "# a real daemon + cachectl + bad input + signals", "ديمون حقيقي مع `cachectl` وإدخال غلط وسيجنالز."], ["cc -std=c11 -Wall -Wextra -o lru_lfu study/lru_lfu.c && ./lru_lfu", "# last line: self-test: OK", "آخر سطر: `self-test: OK`."]]]];
+  root.appendChild(el("div", { class: "wt", html: "الأوامر <span>كلها من <code>README.md</code> و<code>Makefile</code></span>" + ENL("All commands come from README.md and the Makefile") }));
+  G.forEach(function (g) {
+    root.appendChild(el("h3", { html: md(g[0]) + ENL(g[1]) }));
+    g[2].forEach(function (c) {
+      var pre = el("pre"), b = btn2("انسخ", "Copy", function () { copyText(c[0], b); });
+      pre.appendChild(document.createTextNode("$ " + c[0] + "\n")); pre.appendChild(el("span", { class: "out", text: c[1] }));
+      root.appendChild(el("div", { class: "cmdblock" }, [pre, b]));
+      if (c[2]) root.appendChild(el("p", { class: "cnote", html: md(c[2]) }));
+    });
+  });
+})();
+
+})();
+</script>
+</body>
+</html>
