@@ -39,7 +39,7 @@ Two boxes: **T1** (toys seen once) and **T2** (toys seen many times), plus two n
 | ARC | whatever `target` says | adapts | more memory |
 
 ## 4. How the lab (GUI) works
-Open the page (`go run . web 127.0.0.1:8081 -page ../../web/index.html` → http://127.0.0.1:8081). **All five caches get exactly the same requests at the same time**, so you can see who is smartest.
+Open the page (`go run . web 127.0.0.1:8081` → http://127.0.0.1:8081). **All five caches get exactly the same requests at the same time**, so you can see who is smartest.
 
 - **Score cards** — one per algorithm: hits, misses, evictions, hit-rate %, and "saved ms" (every hit saves 50 ms).
 - **Panels** — the actual box contents, in the order the algorithm sees them. The small **badge** on each key: LFU = `xN` plays; LRFU = score; 2Q = `in`/`main`; ARC = `T1`/`T2`; LRU = none.

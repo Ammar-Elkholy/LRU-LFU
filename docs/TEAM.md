@@ -5,15 +5,15 @@ Everything is Go except the web page. The five algorithms live in **one file**,
 
 | # | Role | Lines in `go/study/onefile/main.go` | Size | Be ready to explain |
 |---|------|------|------|---------------------|
-| 1 | Cache core | 1-164 | 163 | `Cache`, the `policy` interface (`hit`/`admit`/`forget`/`dump`), events, stats; why the policy only picks the victim |
-| 2 | LRU + LFU | 165-306 | 136 | LRU: one list, back = victim. LFU: a list per use-count, `lowest`, ties go to the oldest |
-| 3 | LRFU + 2Q | 307-501 | 188 | LRFU: score = uses decayed by age (lambda 0.1). 2Q: `in` probation, `main`, ghost list; scan resistant |
-| 4 | ARC | 502-635 | 133 | T1/T2, ghosts B1/B2, the adaptive `target` |
-| 5 | Protocol + daemon (Ammar) | 636-900 | 264 | Unix socket, line protocol, `parse`/`execute`, mutex + goroutine per client, SUBSCRIBE |
-| 6 | Workload + bench + load + `main()` | 901-1030, 1612-end | 206 | xorshift64, uniform/zipf/scan/shift, golden hit counts, `bench`, `load`, command dispatch |
-| 7 | Bridge core | 1031-1201 | 195 | One cache per policy fed the same requests, ticker loop, SSE publish |
-| 8 | HTTP API + SSE | 1202-1436 | 208 | `/api/*` handlers, validation, Server-Sent Events |
-| 9 | Self-test | 1437-1611 | 181 | Golden numbers, invariants, parser, daemon + HTTP checks, `selftest` |
+| 1 | Cache core | 1-149 | 163 | `Cache`, the `policy` interface (`hit`/`admit`/`forget`/`dump`), events, stats; why the policy only picks the victim |
+| 2 | LRU + LFU | 150-273 | 136 | LRU: one list, back = victim. LFU: a list per use-count, `lowest`, ties go to the oldest |
+| 3 | LRFU + 2Q | 274-434 | 188 | LRFU: score = uses decayed by age (lambda 0.1). 2Q: `in` probation, `main`, ghost list; scan resistant |
+| 4 | ARC | 435-551 | 133 | T1/T2, ghosts B1/B2, the adaptive `target` |
+| 5 | Protocol + daemon (Ammar) | 552-790 | 264 | Unix socket, line protocol, `parse`/`execute`, mutex + goroutine per client, SUBSCRIBE |
+| 6 | Workload + bench + load + `main()` | 791-907, 1460-end | 206 | xorshift64, uniform/zipf/scan/shift, golden hit counts, `bench`, `load`, command dispatch |
+| 7 | Bridge core | 908-1056 | 195 | One cache per policy fed the same requests, ticker loop, SSE publish |
+| 8 | HTTP API + SSE | 1057-1287 | 208 | `/api/*` handlers, validation, Server-Sent Events |
+| 9 | Self-test | 1288-1459 | 181 | Golden numbers, invariants, parser, daemon + HTTP checks, `selftest` |
 
 Every role is code. The study guides are `ZAKER-YASTA-AR.md` and `STUDY-GUIDE-EN.md`; the GUI and algorithm explainers are `GUI-AND-ALGORITHMS-AR.md` / `-EN.md`.
 

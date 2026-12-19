@@ -5,15 +5,15 @@
 // Everything is plain Go standard library. Every part is real, working code and
 // every part has something technical to explain.
 //
-//	ROLE 1  Cache core         lines    1-164   header, Cache, the policy interface, events, stats, fake slow backend
-//	ROLE 2  LRU + LFU          lines  165-306   1 list / 1 list per use-count + lowest
-//	ROLE 3  LRFU + 2Q          lines  307-501   decayed score / two queues + ghost list (scan resistant)
-//	ROLE 4  ARC                lines  502-635   self-tuning, 4 lists, adaptive target
-//	ROLE 5  Protocol + daemon  lines  636-900   text protocol, Unix socket, goroutine per client, ctl client
-//	ROLE 6  Workload + main    lines  901-1030 + 1612-end   xorshift generator, zipf/scan/shift, bench, load, main()
-//	ROLE 7  Bridge core        lines 1031-1201  state, caches per policy, ticker loop, SSE publish, helpers
-//	ROLE 8  HTTP API + SSE     lines 1202-1436  /api/* handlers, validation, Server-Sent Events
-//	ROLE 9  Self-test          lines 1437-1611  contains/findPage, golden numbers, invariants, parser, daemon + HTTP tests
+//	ROLE 1  Cache core         lines    1-149   header, Cache, the policy interface, events, stats, fake slow backend
+//	ROLE 2  LRU + LFU          lines  150-273   1 list / 1 list per use-count + lowest
+//	ROLE 3  LRFU + 2Q          lines  274-434   decayed score / two queues + ghost list (scan resistant)
+//	ROLE 4  ARC                lines  435-551   self-tuning, 4 lists, adaptive target
+//	ROLE 5  Protocol + daemon  lines  552-790   text protocol, Unix socket, goroutine per client, ctl client
+//	ROLE 6  Workload + main    lines  791-907 + 1460-end   xorshift generator, zipf/scan/shift, bench, load, main()
+//	ROLE 7  Bridge core        lines 908-1056  state, caches per policy, ticker loop, SSE publish, helpers
+//	ROLE 8  HTTP API + SSE     lines 1057-1287  /api/* handlers, validation, Server-Sent Events
+//	ROLE 9  Self-test          lines 1288-1459  contains/findPage, golden numbers, invariants, parser, daemon + HTTP tests
 //
 // (line numbers above are for main.go; this file has extra comment lines)
 //
