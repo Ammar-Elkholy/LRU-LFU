@@ -53,30 +53,31 @@ import (
 // So all five algorithms plug into the same Cache through 4 methods.
 // ======================================================================
 
-// Policies are the names newCache accepts, in the order the GUI shows them.
+// policy names, in the order the UI lists them
 var Policies = []string{"lru", "lfu", "lrfu", "2q", "arc"}
 
-// Backend is the pretend slow database. A GET miss "fetches" from it, which costs 50 ms in real life.
+// simulated backend cost of a miss
 const BackendLatencyMS = 50
 
+// stand-in for the slow backend
 func fetch(key string) string { return "value-of-" + key }
 
 type Stats struct{ Hits, Misses, Evictions uint64 }
 
-// Entry is one line of Dump. Freq is a badge whose meaning depends on the policy:
-//
-//	lru 0 | lfu use count | lrfu score x100 | 2q 1=in 2=main | arc 1=T1 2=T2
+// Freq is policy specific: lfu=use count, lrfu=score*100, 2q/arc=queue id
 type Entry struct {
 	Key  string `json:"key"`
 	Freq uint   `json:"freq"`
 }
 
-// policy is the ONE thing that differs between the algorithms.
+// policy tracks keys only; Cache owns the values
 type policy interface {
-	hit(key string)                                 // a cached key was just used
-	admit(key string) (victim string, evicted bool) // a NEW key arrives; if full, drop one and name it
-	forget(key string)                              // the user deleted the key
-	dump() []Entry                                  // keys in the cache, next victim first
+	hit(key string)
+	// admit a new key; if full, evict and return the victim
+	admit(key string) (victim string, evicted bool)
+	forget(key string)
+	// next victim first
+	dump() []Entry
 }
 
 type Cache struct {
@@ -85,9 +86,10 @@ type Cache struct {
 	values   map[string]string
 	pol      policy
 	stats    Stats
-	listener func(ev, key string) // told about hit/miss/insert/update/evict/delete
+	listener func(ev, key string)
 }
 
+// factory, returns an error on an unknown policy name
 func newCache(capacity int, name string) (*Cache, error) {
 	if capacity < 1 {
 		return nil, fmt.Errorf("capacity must be at least 1")
@@ -116,7 +118,7 @@ func (c *Cache) emit(ev, key string) {
 	}
 }
 
-// Get: a hit counts as a use. A miss changes nothing inside (the caller decides to Set).
+// a hit counts as a use, a miss changes nothing
 func (c *Cache) Get(key string) (string, bool) {
 	v, ok := c.values[key]
 	if !ok {
@@ -130,8 +132,7 @@ func (c *Cache) Get(key string) (string, bool) {
 	return v, true
 }
 
-// Set: an existing key is updated (counts as a use, never evicts).
-// A new key on a full cache evicts whatever the policy names.
+// update in place if present, otherwise admit (may evict)
 func (c *Cache) Set(key, value string) {
 	if _, ok := c.values[key]; ok {
 		c.values[key] = value
@@ -140,7 +141,8 @@ func (c *Cache) Set(key, value string) {
 		return
 	}
 	if victim, evicted := c.pol.admit(key); evicted {
-		c.emit("evict", victim) // announce while the victim is still stored
+		// emit before delete so listeners can still see the value
+		c.emit("evict", victim)
 		delete(c.values, victim)
 		c.stats.Evictions++
 	}
@@ -167,10 +169,11 @@ func (c *Cache) Dump() []Entry { return c.pol.dump() }
 // One list, ordered by last use: front = used just now, back = victim.
 // ======================================================================
 
+// front = most recent, back = victim
 type lru struct {
 	capacity int
-	order    *list.List               // front = newest, back = oldest
-	at       map[string]*list.Element // key -> its place in the list
+	order    *list.List
+	at       map[string]*list.Element
 }
 
 func newLRU(capacity int) *lru {
@@ -178,9 +181,10 @@ func newLRU(capacity int) *lru {
 }
 
 func (p *lru) hit(key string) {
-	p.order.MoveToFront(p.at[key]) // used now: newest
+	p.order.MoveToFront(p.at[key])
 }
 
+// evict from the back when full, new key goes to the front
 func (p *lru) admit(key string) (victim string, evicted bool) {
 	if len(p.at) >= p.capacity {
 		victim, evicted = p.order.Back().Value.(string), true
@@ -195,9 +199,10 @@ func (p *lru) forget(key string) {
 	delete(p.at, key)
 }
 
+// oldest first
 func (p *lru) dump() []Entry {
 	out := make([]Entry, 0, len(p.at))
-	for e := p.order.Back(); e != nil; e = e.Prev() { // oldest first
+	for e := p.order.Back(); e != nil; e = e.Prev() {
 		out = append(out, Entry{Key: e.Value.(string)})
 	}
 	return out
@@ -215,21 +220,22 @@ func (p *lru) dump() []Entry {
 
 type lfuItem struct {
 	key   string
-	count uint // how many times the key was used
+	count uint
 }
 
+// one list per use count; victim = oldest key of the lowest count
 type lfu struct {
 	capacity int
-	byCount  map[uint]*list.List      // use count -> keys with that count
-	at       map[string]*list.Element // key -> its place (Value is *lfuItem)
-	lowest   uint                     // smallest use count that has keys
+	byCount  map[uint]*list.List
+	at       map[string]*list.Element
+	// smallest count that currently has keys
+	lowest uint
 }
 
 func newLFU(capacity int) *lfu {
 	return &lfu{capacity: capacity, byCount: make(map[uint]*list.List), at: make(map[string]*list.Element)}
 }
 
-// place puts the item at the newest end of the list for its count.
 func (p *lfu) place(item *lfuItem) {
 	if p.byCount[item.count] == nil {
 		p.byCount[item.count] = list.New()
@@ -237,7 +243,6 @@ func (p *lfu) place(item *lfuItem) {
 	p.at[item.key] = p.byCount[item.count].PushFront(item)
 }
 
-// unplace takes the key out of its list and drops the list if it is now empty.
 func (p *lfu) unplace(key string) *lfuItem {
 	item := p.at[key].Value.(*lfuItem)
 	l := p.byCount[item.count]
@@ -249,7 +254,7 @@ func (p *lfu) unplace(key string) *lfuItem {
 	return item
 }
 
-// findLowest recomputes `lowest` (needed after a delete or an eviction).
+// needs a rescan after delete/evict
 func (p *lfu) findLowest() {
 	p.lowest = 0
 	for count := range p.byCount {
@@ -259,19 +264,21 @@ func (p *lfu) findLowest() {
 	}
 }
 
+// move the key up one count list
 func (p *lfu) hit(key string) {
 	item := p.unplace(key)
-	item.count++ // used once more: move up one list
+	item.count++
 	p.place(item)
 	p.findLowest()
 }
 
+// new keys start at count 1
 func (p *lfu) admit(key string) (victim string, evicted bool) {
 	if len(p.at) >= p.capacity {
 		victim, evicted = p.byCount[p.lowest].Back().Value.(*lfuItem).key, true
 		p.unplace(victim)
 	}
-	p.place(&lfuItem{key: key, count: 1}) // a new key has been used once
+	p.place(&lfuItem{key: key, count: 1})
 	p.lowest = 1
 	return
 }
@@ -281,6 +288,7 @@ func (p *lfu) forget(key string) {
 	p.findLowest()
 }
 
+// ascending count, oldest first within a count
 func (p *lfu) dump() []Entry {
 	counts := make([]int, 0, len(p.byCount))
 	for count := range p.byCount {
@@ -289,7 +297,7 @@ func (p *lfu) dump() []Entry {
 	sort.Ints(counts)
 	out := make([]Entry, 0, len(p.at))
 	for _, count := range counts {
-		for e := p.byCount[uint(count)].Back(); e != nil; e = e.Prev() { // oldest first
+		for e := p.byCount[uint(count)].Back(); e != nil; e = e.Prev() {
 			out = append(out, Entry{Key: e.Value.(*lfuItem).key, Freq: uint(count)})
 		}
 	}
@@ -313,14 +321,16 @@ func (p *lfu) dump() []Entry {
 // Finding the victim scans all keys (O(n)): slower, but easy to read.
 // ======================================================================
 
-const lrfuLambda = 0.1 // in between: recent uses count more, old ones fade slowly
+// decay rate: ~0 behaves like LFU, ~1 like LRU
+const lrfuLambda = 0.1
 
 type lrfuItem struct {
 	key   string
-	score float64 // CRF as it was at time `last`
-	last  uint64  // time of the last use
+	score float64
+	last  uint64
 }
 
+// clock ticks on every use/insert (logical time)
 type lrfu struct {
 	capacity int
 	clock    uint64
@@ -331,7 +341,7 @@ func newLRFU(capacity int) *lrfu {
 	return &lrfu{capacity: capacity, items: make(map[string]*lrfuItem)}
 }
 
-// scoreNow is the item's CRF right now: its old score, faded by the time passed.
+// old score decayed by the time since last use
 func (p *lrfu) scoreNow(it *lrfuItem) float64 {
 	return it.score * math.Pow(0.5, lrfuLambda*float64(p.clock-it.last))
 }
@@ -339,11 +349,11 @@ func (p *lrfu) scoreNow(it *lrfuItem) float64 {
 func (p *lrfu) hit(key string) {
 	p.clock++
 	it := p.items[key]
-	it.score = 1 + p.scoreNow(it) // fade the old uses, add this one
+	it.score = 1 + p.scoreNow(it)
 	it.last = p.clock
 }
 
-// ranked returns all items, lowest score first (tie: used longest ago first).
+// ascending score, ties broken by oldest use
 func (p *lrfu) ranked() []*lrfuItem {
 	all := make([]*lrfuItem, 0, len(p.items))
 	for _, it := range p.items {
@@ -359,6 +369,7 @@ func (p *lrfu) ranked() []*lrfuItem {
 	return all
 }
 
+// victim scan is O(n), fine for a demo
 func (p *lrfu) admit(key string) (victim string, evicted bool) {
 	p.clock++
 	if len(p.items) >= p.capacity {
@@ -371,6 +382,7 @@ func (p *lrfu) admit(key string) (victim string, evicted bool) {
 
 func (p *lrfu) forget(key string) { delete(p.items, key) }
 
+// score*100 so the UI can show an integer
 func (p *lrfu) dump() []Entry {
 	out := make([]Entry, 0, len(p.items))
 	for _, it := range p.ranked() {
@@ -396,12 +408,13 @@ func (p *lrfu) dump() []Entry {
 
 type twoQSlot struct {
 	el    *list.Element
-	queue *list.List // the queue the key is in
+	queue *list.List
 }
 
+// in: FIFO probation, main: LRU, ghost: keys recently dropped from in
 type twoQ struct {
 	capacity, inShare, ghostMax int
-	in, main, ghost             *list.List // front = newest
+	in, main, ghost             *list.List
 	at                          map[string]*twoQSlot
 	ghostAt                     map[string]*list.Element
 }
@@ -409,6 +422,7 @@ type twoQ struct {
 func newTwoQ(capacity int) *twoQ {
 	return &twoQ{
 		capacity: capacity,
+		// in gets 1/4 of the capacity, ghost remembers capacity/2 keys
 		inShare:  max(1, capacity/4),
 		ghostMax: max(1, capacity/2),
 		in:       list.New(), main: list.New(), ghost: list.New(),
@@ -418,11 +432,11 @@ func newTwoQ(capacity int) *twoQ {
 
 func (p *twoQ) hit(key string) {
 	if s := p.at[key]; s.queue == p.main {
-		p.main.MoveToFront(s.el) // main is LRU; `in` is FIFO, so a hit there changes nothing
+		p.main.MoveToFront(s.el)
 	}
 }
 
-// victimQueue is where the next eviction would come from.
+// evict from in once it exceeds its share, else from main
 func (p *twoQ) victimQueue() *list.List {
 	if p.in.Len() > p.inShare || p.main.Len() == 0 {
 		return p.in
@@ -430,6 +444,7 @@ func (p *twoQ) victimQueue() *list.List {
 	return p.main
 }
 
+// ghost hit: key was dropped too early, send it straight to main
 func (p *twoQ) admit(key string) (victim string, evicted bool) {
 	_, wasGhost := p.ghostAt[key]
 	if wasGhost {
@@ -440,7 +455,7 @@ func (p *twoQ) admit(key string) (victim string, evicted bool) {
 		q := p.victimQueue()
 		victim, evicted = q.Back().Value.(string), true
 		p.forget(victim)
-		if q == p.in { // remember it, in case it comes back soon
+		if q == p.in {
 			p.ghostAt[victim] = p.ghost.PushFront(victim)
 			if p.ghost.Len() > p.ghostMax {
 				p.dropGhost(p.ghost.Back())
@@ -449,7 +464,7 @@ func (p *twoQ) admit(key string) (victim string, evicted bool) {
 	}
 	q := p.in
 	if wasGhost {
-		q = p.main // it came back: it deserves the main queue
+		q = p.main
 	}
 	p.at[key] = &twoQSlot{el: q.PushFront(key), queue: q}
 	return
@@ -466,7 +481,7 @@ func (p *twoQ) forget(key string) {
 }
 
 func (p *twoQ) dump() []Entry {
-	first := p.victimQueue() // the queue the next victim comes from is listed first
+	first := p.victimQueue()
 	second := p.main
 	if first == p.main {
 		second = p.in
@@ -477,7 +492,7 @@ func (p *twoQ) dump() []Entry {
 		if q == p.main {
 			badge = 2
 		}
-		for e := q.Back(); e != nil; e = e.Prev() { // oldest first
+		for e := q.Back(); e != nil; e = e.Prev() {
 			out = append(out, Entry{Key: e.Value.(string), Freq: badge})
 		}
 	}
@@ -502,13 +517,14 @@ func (p *twoQ) dump() []Entry {
 
 type arcSlot struct {
 	el   *list.Element
-	list *list.List // t1, t2, b1 or b2
+	list *list.List
 }
 
+// t1: seen once, t2: seen 2+ times, b1/b2: ghosts of each. target = wanted size of t1
 type arc struct {
 	capacity, target int
-	t1, t2, b1, b2   *list.List          // front = newest
-	where            map[string]*arcSlot // every key we know, ghosts included
+	t1, t2, b1, b2   *list.List
+	where            map[string]*arcSlot
 }
 
 func newARC(capacity int) *arc {
@@ -519,7 +535,6 @@ func newARC(capacity int) *arc {
 	}
 }
 
-// moveToFront puts key at the newest end of list `to` (adding it if unknown).
 func (p *arc) moveToFront(key string, to *list.List) {
 	p.remove(key)
 	p.where[key] = &arcSlot{el: to.PushFront(key), list: to}
@@ -532,7 +547,6 @@ func (p *arc) remove(key string) {
 	}
 }
 
-// dropOldest forgets the oldest key of a list and returns it.
 func (p *arc) dropOldest(l *list.List) string {
 	key := l.Back().Value.(string)
 	p.remove(key)
@@ -541,7 +555,7 @@ func (p *arc) dropOldest(l *list.List) string {
 
 func (p *arc) resident() int { return p.t1.Len() + p.t2.Len() }
 
-// takeFromT1 says which list gives up a key: t1 if it is over its target.
+// REPLACE step of the paper: evict from t1 when it is over target
 func (p *arc) takeFromT1(newKeyWasInB2 bool) bool {
 	t1 := p.t1.Len()
 	if p.t2.Len() == 0 {
@@ -550,7 +564,7 @@ func (p *arc) takeFromT1(newKeyWasInB2 bool) bool {
 	return t1 >= 1 && (t1 > p.target || (newKeyWasInB2 && t1 == p.target))
 }
 
-// makeRoom evicts one resident key and keeps its name as a ghost.
+// evicts one resident key and records it as a ghost
 func (p *arc) makeRoom(newKeyWasInB2 bool) (victim string, evicted bool) {
 	if p.resident() < p.capacity {
 		return "", false
@@ -565,25 +579,27 @@ func (p *arc) makeRoom(newKeyWasInB2 bool) (victim string, evicted bool) {
 	return victim, true
 }
 
-func (p *arc) hit(key string) { p.moveToFront(key, p.t2) } // seen again: frequent
+func (p *arc) hit(key string) { p.moveToFront(key, p.t2) }
 
 func (p *arc) admit(key string) (victim string, evicted bool) {
 	switch s := p.where[key]; {
-	case s != nil && s.list == p.b1: // ghost hit: we evicted it too soon from t1
+	// b1 hit: grow target
+	case s != nil && s.list == p.b1:
 		p.target = min(p.capacity, p.target+max(p.b2.Len()/p.b1.Len(), 1))
 		victim, evicted = p.makeRoom(false)
 		p.moveToFront(key, p.t2)
-	case s != nil && s.list == p.b2: // ghost hit: we evicted it too soon from t2
+	// b2 hit: shrink target
+	case s != nil && s.list == p.b2:
 		p.target = max(0, p.target-max(p.b1.Len()/p.b2.Len(), 1))
 		victim, evicted = p.makeRoom(true)
 		p.moveToFront(key, p.t2)
-	default: // never seen (or forgotten)
+	default:
 		total := p.t1.Len() + p.t2.Len() + p.b1.Len() + p.b2.Len()
 		if p.t1.Len()+p.b1.Len() == p.capacity {
 			if p.t1.Len() < p.capacity {
 				p.dropOldest(p.b1)
 				victim, evicted = p.makeRoom(false)
-			} else { // t1 fills the whole cache and has no ghosts: plain eviction
+			} else {
 				victim, evicted = p.dropOldest(p.t1), true
 			}
 		} else if total >= p.capacity {
@@ -610,7 +626,7 @@ func (p *arc) dump() []Entry {
 		if l == p.t2 {
 			badge = 2
 		}
-		for e := l.Back(); e != nil; e = e.Prev() { // oldest first
+		for e := l.Back(); e != nil; e = e.Prev() {
 			out = append(out, Entry{Key: e.Value.(string), Freq: badge})
 		}
 	}
@@ -638,6 +654,7 @@ func (p *arc) dump() []Entry {
 // ======================================================================
 
 const (
+	// protocol limits
 	maxKeyLen   = 64
 	maxValueLen = 1024
 	maxLineLen  = maxKeyLen + maxValueLen + 64
@@ -645,10 +662,10 @@ const (
 
 type command struct {
 	verb, key, value string
-	err              string // set when the line is bad
+	err              string
 }
 
-// parse turns one line into a command. Values may contain spaces.
+// validates one raw line into a command
 func parse(line string) command {
 	line = strings.TrimSpace(line)
 	if line == "" {
@@ -694,18 +711,18 @@ func parse(line string) command {
 	return command{verb: verb, key: key, value: value}
 }
 
-// execute runs one command on a cache and returns the one-line reply.
-// The daemon (this part) and the web bridge (part 9) both use it, so they speak the same protocol.
+// runs a command, shared by the daemon, bench and web bridge
 func execute(c *Cache, cmd command) string {
 	if cmd.err != "" {
 		return "ERR " + cmd.err
 	}
 	switch cmd.verb {
+	// read-through: a miss loads from the backend and stores it
 	case "GET":
 		if v, ok := c.Get(cmd.key); ok {
 			return "HIT " + v
 		}
-		v := fetch(cmd.key) // miss: read-through
+		v := fetch(cmd.key)
 		c.Set(cmd.key, v)
 		return "MISS " + v
 	case "SET":
@@ -727,26 +744,27 @@ func execute(c *Cache, cmd command) string {
 		}
 		return strings.Join(parts, " ")
 	case "SUBSCRIBE", "QUIT":
-		return "OK" // the server acts on these itself
+		return "OK"
 	}
 	return "ERR unknown command"
 }
 
 type client struct {
 	conn       net.Conn
-	out        chan string // lines waiting to be written; closed when the client is gone
+	out        chan string
 	subscribed bool
 	closed     bool
 }
 
+// mu guards the cache, it is not thread safe
 type daemon struct {
-	mu      sync.Mutex // guards the cache AND the client set
+	mu      sync.Mutex
 	cache   *Cache
 	clients map[*client]bool
 	ln      net.Listener
 }
 
-// send queues a line for a client. Caller holds d.mu. A client that cannot keep up is dropped.
+// drop the client if its queue is full instead of blocking
 func (d *daemon) send(c *client, line string) {
 	if c.closed {
 		return
@@ -758,7 +776,6 @@ func (d *daemon) send(c *client, line string) {
 	}
 }
 
-// drop removes a client. Caller holds d.mu. Closing `out` ends its writer goroutine.
 func (d *daemon) drop(c *client) {
 	if c.closed {
 		return
@@ -768,13 +785,13 @@ func (d *daemon) drop(c *client) {
 	close(c.out)
 }
 
-// serve listens on a Unix socket until the process gets SIGINT/SIGTERM.
+// refuses to start if a live daemon already owns the socket
 func serve(path string, c *Cache) error {
-	if conn, err := net.Dial("unix", path); err == nil { // somebody answers: refuse to steal the socket
+	if conn, err := net.Dial("unix", path); err == nil {
 		conn.Close()
 		return fmt.Errorf("a daemon is already running on %s", path)
 	}
-	os.Remove(path) // stale file from a crashed run
+	os.Remove(path)
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		return err
@@ -788,10 +805,10 @@ func serve(path string, c *Cache) error {
 	return nil
 }
 
-// runDaemon accepts clients until the listener is closed.
 func runDaemon(ln net.Listener, c *Cache) {
 	d := &daemon{cache: c, clients: map[*client]bool{}, ln: ln}
-	c.listener = func(ev, key string) { // runs inside Get/Set/Delete, so d.mu is already held
+	// push events to subscribed clients
+	c.listener = func(ev, key string) {
 		for cl := range d.clients {
 			if cl.subscribed {
 				d.send(cl, "EVT "+ev+" "+key)
@@ -807,7 +824,7 @@ func runDaemon(ln net.Listener, c *Cache) {
 	}
 }
 
-// handle is the goroutine of one client.
+// one reader loop here, one writer goroutine per client
 func (d *daemon) handle(conn net.Conn) {
 	cl := &client{conn: conn, out: make(chan string, 256)}
 	d.mu.Lock()
@@ -815,7 +832,7 @@ func (d *daemon) handle(conn net.Conn) {
 	d.mu.Unlock()
 
 	done := make(chan struct{})
-	go func() { // writer: the only goroutine that writes to this connection
+	go func() {
 		w := bufio.NewWriter(conn)
 		for line := range cl.out {
 			w.WriteString(line + "\n")
@@ -840,7 +857,7 @@ func (d *daemon) handle(conn net.Conn) {
 		d.send(cl, reply)
 		quit := cmd.err == "" && cmd.verb == "QUIT"
 		if quit {
-			d.drop(cl) // reply is already queued; the writer flushes it, then closes
+			d.drop(cl)
 		}
 		d.mu.Unlock()
 		if quit {
@@ -853,7 +870,7 @@ func (d *daemon) handle(conn net.Conn) {
 	<-done
 }
 
-// ask is the tiny client used by `ctl` and `load`: one line out, one line back.
+// write one line, read one reply line
 func ask(conn net.Conn, r *bufio.Reader, line string) (string, error) {
 	if _, err := conn.Write([]byte(line + "\n")); err != nil {
 		return "", err
@@ -896,13 +913,14 @@ func ctl(path string, args []string) int {
 
 var patterns = []string{"uniform", "zipf", "scan", "shift"}
 
+// deterministic: same seed, same stream
 type Workload struct {
 	pattern    string
 	keys       int
 	shiftEvery int
 	made       int
 	rng        uint64
-	cumulative []float64 // running totals of 1/(i+1), for picking a zipf key
+	cumulative []float64
 }
 
 func newWorkload(pattern string, keys int, seed uint64, shiftEvery int) *Workload {
@@ -910,7 +928,7 @@ func newWorkload(pattern string, keys int, seed uint64, shiftEvery int) *Workloa
 		shiftEvery = 1
 	}
 	if seed == 0 {
-		seed = 1 // xorshift must never start at 0
+		seed = 1
 	}
 	w := &Workload{pattern: pattern, keys: keys, shiftEvery: shiftEvery, rng: seed}
 	total := 0.0
@@ -921,7 +939,7 @@ func newWorkload(pattern string, keys int, seed uint64, shiftEvery int) *Workloa
 	return w
 }
 
-// next is xorshift64: 3 shifts and 3 xors give a decent random stream.
+// xorshift64
 func (w *Workload) next() uint64 {
 	x := w.rng
 	x ^= x << 13
@@ -931,9 +949,9 @@ func (w *Workload) next() uint64 {
 	return x
 }
 
-// zipfPick draws a number in [0,total) and binary-searches the first running total >= it.
+// binary search over cumulative weights
 func (w *Workload) zipfPick() int {
-	target := float64(w.next()>>11) / 9007199254740992.0 * w.cumulative[w.keys-1] // 2^53
+	target := float64(w.next()>>11) / 9007199254740992.0 * w.cumulative[w.keys-1]
 	lo, hi := 0, w.keys-1
 	for lo < hi {
 		mid := (lo + hi) / 2
@@ -946,7 +964,6 @@ func (w *Workload) zipfPick() int {
 	return lo
 }
 
-// Next returns the next key number.
 func (w *Workload) Next() int {
 	n := w.made
 	w.made++
@@ -965,8 +982,7 @@ func (w *Workload) Next() int {
 	return w.zipfPick()
 }
 
-// runBench plays `requests` requests on a fresh cache like the daemon does
-// (GET; on a miss, SET) and returns the hit count.
+// returns the hit count, compared against golden in selftest
 func runBench(policy, pattern string, capacity, keys, requests int) int {
 	c, _ := newCache(capacity, policy)
 	w := newWorkload(pattern, keys, 42, 300)
@@ -991,7 +1007,6 @@ func bench() {
 	}
 }
 
-// load sends n GETs of a pattern to a running daemon, then prints its STATS.
 func load(path, pattern string, n int) int {
 	conn, err := net.Dial("unix", path)
 	if err != nil {
@@ -1064,20 +1079,21 @@ type State struct {
 	Sides    []Side  `json:"sides"`
 }
 
+// browser can't speak unix sockets: one cache per policy, all fed the same workload
 type Bridge struct {
 	mu       sync.Mutex
 	page     []byte
-	caches   []*Cache // same order as Policies
+	caches   []*Cache
 	wl       *Workload
 	last     map[string]*lastEvent
-	subs     map[chan string]bool // SSE clients
+	subs     map[chan string]bool
 	running  bool
 	pattern  string
 	keys     int
 	capacity int
 	rate     float64
-	seq      int64 // event counter
-	sent     int64 // workload requests so far
+	seq      int64
+	sent     int64
 	done     chan struct{}
 }
 
@@ -1090,14 +1106,14 @@ func newBridge(page []byte) *Bridge {
 	return b
 }
 
-// build makes fresh caches and a fresh workload. Caller holds b.mu (or nobody shares b yet).
+// (re)creates the caches and wires events to SSE
 func (b *Bridge) build() {
 	b.caches = nil
 	b.last = map[string]*lastEvent{}
 	for _, name := range Policies {
 		c, _ := newCache(b.capacity, name)
 		name := name
-		c.listener = func(ev, key string) { // runs inside cache calls: b.mu is held
+		c.listener = func(ev, key string) {
 			b.seq++
 			b.last[name] = &lastEvent{ev, key}
 			msg, _ := json.Marshal(map[string]any{"seq": b.seq, "side": name, "type": ev, "key": key})
@@ -1108,7 +1124,7 @@ func (b *Bridge) build() {
 	b.wl = newWorkload(b.pattern, b.keys, 42, 20)
 }
 
-// publish hands a message to every SSE client; one that is too slow just misses it.
+// non-blocking fan-out to SSE subscribers
 func (b *Bridge) publish(msg string) {
 	for ch := range b.subs {
 		select {
@@ -1134,7 +1150,6 @@ func stateMsg(st State) string {
 	return "event: state\ndata: " + string(data) + "\n\n"
 }
 
-// step sends n workload requests to every cache. Caller holds b.mu.
 func (b *Bridge) step(n int) {
 	for i := 0; i < n; i++ {
 		cmd := command{verb: "GET", key: fmt.Sprintf("key%d", b.wl.Next())}
@@ -1145,7 +1160,7 @@ func (b *Bridge) step(n int) {
 	}
 }
 
-// loop is the heartbeat: `rate` requests/second while running, and a state push every 500 ms.
+// ticker drives the workload at `rate` req/s, state pushed every 500ms
 func (b *Bridge) loop() {
 	tick := time.NewTicker(40 * time.Millisecond)
 	defer tick.Stop()
@@ -1183,7 +1198,7 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// route makes a handler that only accepts one HTTP method and turns a panic into a 500.
+// method check + panic recovery
 func route(method string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -1241,7 +1256,7 @@ func (b *Bridge) handler() http.Handler {
 	return mux
 }
 
-// handleConfig validates every field first, then applies them all (all or nothing).
+// validate every field before touching state
 func (b *Bridge) handleConfig(w http.ResponseWriter, r *http.Request) {
 	data, ok := body(w, r)
 	if !ok {
@@ -1295,6 +1310,7 @@ func (b *Bridge) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// capacity change rebuilds the caches, pattern/keys only restart the stream
 	rebuild, newStream := false, false
 	if running != nil {
 		b.running = *running
@@ -1303,7 +1319,7 @@ func (b *Bridge) handleConfig(w http.ResponseWriter, r *http.Request) {
 		b.rate = *rate
 	}
 	if capacity != nil && *capacity != b.capacity {
-		b.capacity, rebuild = *capacity, true // the caches must be rebuilt
+		b.capacity, rebuild = *capacity, true
 	}
 	if pattern != nil && *pattern != b.pattern {
 		b.pattern, newStream = *pattern, true
@@ -1340,6 +1356,7 @@ func (b *Bridge) handleStep(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, b.state())
 }
 
+// QUIT/SUBSCRIBE make no sense over HTTP
 func (b *Bridge) handleCmd(w http.ResponseWriter, r *http.Request) {
 	data, ok := body(w, r)
 	if !ok {
@@ -1378,7 +1395,7 @@ func (b *Bridge) handleCmd(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
-// handleEvents streams Server-Sent Events: each message is "event: NAME\ndata: JSON\n\n".
+// SSE endpoint, ping keeps idle connections alive
 func (b *Bridge) handleEvents(w http.ResponseWriter, r *http.Request) {
 	fl, ok := w.(http.Flusher)
 	if !ok {
@@ -1426,7 +1443,7 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-// findPage looks for the web page next to the project (or at the -page path).
+// looks for web/index.html in a few likely places
 func findPage(path string) []byte {
 	for _, p := range []string{path, "../../web/index.html", "go/web/index.html", "web/index.html"} {
 		if p == "" {
@@ -1443,8 +1460,7 @@ func findPage(path string) []byte {
 // SELF-TEST: `go run . selftest`
 // ----------------------------------------------------------------------
 
-// golden[pattern][policy] = hits out of 2000 requests (capacity 16, 60 keys, seed 42).
-// The Go packages, the in-browser demo and the C/Rust twins must all print these.
+// expected hit counts: cap 16, 60 keys, seed 42, 2000 requests
 var golden = map[string]map[string]int{
 	"zipf":    {"lru": 1239, "lfu": 1397, "lrfu": 1269, "2q": 1290, "arc": 1291},
 	"scan":    {"lru": 0, "lfu": 0, "lrfu": 0, "2q": 0, "arc": 0},
@@ -1463,7 +1479,6 @@ func selftest() int {
 		fmt.Println("  FAIL ", name, fmt.Sprint(detail...))
 	}
 
-	// Parts 2-6: same hit counts as the Go packages / browser demo.
 	for _, pat := range patterns {
 		for _, pol := range Policies {
 			got := runBench(pol, pat, 16, 60, 2000)
@@ -1471,9 +1486,9 @@ func selftest() int {
 		}
 	}
 
-	// Parts 1-6: invariants under random SET/GET/DEL.
 	for _, pol := range Policies {
 		c, _ := newCache(5, pol)
+		// random op sequence, checks size <= capacity and dump == stored keys
 		seed, bad := uint64(7), ""
 		for i := 0; i < 3000 && bad == ""; i++ {
 			seed = seed*6364136223846793005 + 1442695040888963407
@@ -1500,7 +1515,6 @@ func selftest() int {
 		check("invariants "+pol, bad == "", bad)
 	}
 
-	// Part 7: parser and replies.
 	for line, want := range map[string]string{
 		"": "empty command", "FLY a": "unknown command", "GET": "missing key", "SET a": "missing value",
 		"STATS x": "this command takes no arguments", "GET a b": "too many arguments",
@@ -1511,7 +1525,6 @@ func selftest() int {
 	r := []string{execute(c, parse("SET a 1")), execute(c, parse("GET a")), execute(c, parse("GET b")), execute(c, parse("DEL zz"))}
 	check("protocol replies", strings.Join(r, "|") == "OK|HIT 1|MISS value-of-b|NOTFOUND", r)
 
-	// Part 7: a real daemon on a Unix socket, with SUBSCRIBE.
 	dir, _ := os.MkdirTemp("", "onefile")
 	defer os.RemoveAll(dir)
 	sock := dir + "/s"
@@ -1538,7 +1551,6 @@ func selftest() int {
 		ln.Close()
 	}
 
-	// Part 8: the generator is deterministic.
 	w1, w2 := newWorkload("zipf", 60, 42, 300), newWorkload("zipf", 60, 42, 300)
 	same := true
 	for i := 0; i < 500; i++ {
@@ -1546,7 +1558,6 @@ func selftest() int {
 	}
 	check("workload is deterministic", same)
 
-	// Part 9: the HTTP API.
 	b := newBridge([]byte("<html></html>"))
 	b.running = false
 	srv := httptest.NewServer(b.handler())
@@ -1611,6 +1622,7 @@ func usage() int {
 	return 2
 }
 
+// modes: bench | selftest | daemon | ctl | load | web
 func main() {
 	args := os.Args[1:]
 	if len(args) == 0 {
