@@ -1,0 +1,1674 @@
+// onefile - the WHOLE project in ONE Go file, split into 9 parts (one per teammate).
+//
+// Everything is plain Go standard library. Every part is real, working code and
+// every part has something technical to explain.
+//
+//	PART 1  Cache core        Cache, the policy interface, events, stats, the fake slow backend
+//	PART 2  LRU               Least Recently Used          (1 list)
+//	PART 3  LFU               Least Frequently Used        (1 list per use-count)
+//	PART 4  LRFU              Recency + Frequency score    (decayed counter)
+//	PART 5  2Q                Two queues + ghost list      (scan resistant)
+//	PART 6  ARC               Adaptive Replacement Cache   (self-tuning, 4 lists)
+//	PART 7  Protocol + daemon Text protocol, Unix socket server, goroutine per client, cachectl client
+//	PART 8  Workload + bench  Deterministic xorshift generator, zipf/scan/shift, benchmark, load generator
+//	PART 9  Web bridge        HTTP JSON API, Server-Sent Events, the ticker, self-test (golden numbers)
+//
+// How to run (from this folder):
+//
+//	go run . bench                       compare the 5 policies on 4 traffic patterns
+//	go run . daemon lru /tmp/c.sock 16   start a cache daemon (policy, socket, capacity)
+//	go run . ctl /tmp/c.sock set a 1     talk to it:  get KEY | set KEY VALUE | del KEY | stats | dump
+//	go run . load /tmp/c.sock zipf 1000  send 1000 GETs of a pattern to a running daemon
+//	go run . web 127.0.0.1:8081          the browser lab (open the address in a browser)
+//	go run . selftest                    all checks, prints PASS or the first failure
+//
+// The browser page is ../../web/index.html (pass -page FILE to use another one).
+package main
+
+import (
+	"bufio"
+	"container/list"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/signal"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// ======================================================================
+// PART 1 - CACHE CORE
+//
+// A Cache stores the VALUES and counts hits and misses. It does not decide
+// who gets evicted: it asks a `policy`. The policy only tracks KEYS.
+// So all five algorithms plug into the same Cache through 4 methods.
+// ======================================================================
+
+// Policies are the names newCache accepts, in the order the GUI shows them.
+var Policies = []string{"lru", "lfu", "lrfu", "2q", "arc"}
+
+// Backend is the pretend slow database. A GET miss "fetches" from it, which costs 50 ms in real life.
+const BackendLatencyMS = 50
+
+func fetch(key string) string { return "value-of-" + key }
+
+type Stats struct{ Hits, Misses, Evictions uint64 }
+
+// Entry is one line of Dump. Freq is a badge whose meaning depends on the policy:
+//
+//	lru 0 | lfu use count | lrfu score x100 | 2q 1=in 2=main | arc 1=T1 2=T2
+type Entry struct {
+	Key  string `json:"key"`
+	Freq uint   `json:"freq"`
+}
+
+// policy is the ONE thing that differs between the algorithms.
+type policy interface {
+	hit(key string)                                 // a cached key was just used
+	admit(key string) (victim string, evicted bool) // a NEW key arrives; if full, drop one and name it
+	forget(key string)                              // the user deleted the key
+	dump() []Entry                                  // keys in the cache, next victim first
+}
+
+type Cache struct {
+	name     string
+	capacity int
+	values   map[string]string
+	pol      policy
+	stats    Stats
+	listener func(ev, key string) // told about hit/miss/insert/update/evict/delete
+}
+
+func newCache(capacity int, name string) (*Cache, error) {
+	if capacity < 1 {
+		return nil, fmt.Errorf("capacity must be at least 1")
+	}
+	var p policy
+	switch name {
+	case "lru":
+		p = newLRU(capacity)
+	case "lfu":
+		p = newLFU(capacity)
+	case "lrfu":
+		p = newLRFU(capacity)
+	case "2q":
+		p = newTwoQ(capacity)
+	case "arc":
+		p = newARC(capacity)
+	default:
+		return nil, fmt.Errorf("unknown policy %q (use %s)", name, strings.Join(Policies, ", "))
+	}
+	return &Cache{name: name, capacity: capacity, values: map[string]string{}, pol: p}, nil
+}
+
+func (c *Cache) emit(ev, key string) {
+	if c.listener != nil {
+		c.listener(ev, key)
+	}
+}
+
+// Get: a hit counts as a use. A miss changes nothing inside (the caller decides to Set).
+func (c *Cache) Get(key string) (string, bool) {
+	v, ok := c.values[key]
+	if !ok {
+		c.stats.Misses++
+		c.emit("miss", key)
+		return "", false
+	}
+	c.stats.Hits++
+	c.pol.hit(key)
+	c.emit("hit", key)
+	return v, true
+}
+
+// Set: an existing key is updated (counts as a use, never evicts).
+// A new key on a full cache evicts whatever the policy names.
+func (c *Cache) Set(key, value string) {
+	if _, ok := c.values[key]; ok {
+		c.values[key] = value
+		c.pol.hit(key)
+		c.emit("update", key)
+		return
+	}
+	if victim, evicted := c.pol.admit(key); evicted {
+		c.emit("evict", victim) // announce while the victim is still stored
+		delete(c.values, victim)
+		c.stats.Evictions++
+	}
+	c.values[key] = value
+	c.emit("insert", key)
+}
+
+func (c *Cache) Delete(key string) bool {
+	if _, ok := c.values[key]; !ok {
+		return false
+	}
+	c.pol.forget(key)
+	delete(c.values, key)
+	c.emit("delete", key)
+	return true
+}
+
+func (c *Cache) Dump() []Entry { return c.pol.dump() }
+
+// ======================================================================
+// PART 2 - LRU - Least Recently Used
+//
+// Evict the key nobody touched for the longest time.
+// One list, ordered by last use: front = used just now, back = victim.
+// ======================================================================
+
+type lru struct {
+	capacity int
+	order    *list.List               // front = newest, back = oldest
+	at       map[string]*list.Element // key -> its place in the list
+}
+
+func newLRU(capacity int) *lru {
+	return &lru{capacity: capacity, order: list.New(), at: make(map[string]*list.Element)}
+}
+
+func (p *lru) hit(key string) {
+	p.order.MoveToFront(p.at[key]) // used now: newest
+}
+
+func (p *lru) admit(key string) (victim string, evicted bool) {
+	if len(p.at) >= p.capacity {
+		victim, evicted = p.order.Back().Value.(string), true
+		p.forget(victim)
+	}
+	p.at[key] = p.order.PushFront(key)
+	return
+}
+
+func (p *lru) forget(key string) {
+	p.order.Remove(p.at[key])
+	delete(p.at, key)
+}
+
+func (p *lru) dump() []Entry {
+	out := make([]Entry, 0, len(p.at))
+	for e := p.order.Back(); e != nil; e = e.Prev() { // oldest first
+		out = append(out, Entry{Key: e.Value.(string)})
+	}
+	return out
+}
+
+// ======================================================================
+// PART 3 - LFU - Least Frequently Used
+//
+// Evict the key used the fewest times (tie: the one that waited longest).
+// Keys sit in one list per use count; the victim is the oldest key of the
+// lowest count.
+//
+//	byCount[1] = [D C]   byCount[2] = [A]   byCount[5] = [B]   (front = newest)
+// ======================================================================
+
+type lfuItem struct {
+	key   string
+	count uint // how many times the key was used
+}
+
+type lfu struct {
+	capacity int
+	byCount  map[uint]*list.List      // use count -> keys with that count
+	at       map[string]*list.Element // key -> its place (Value is *lfuItem)
+	lowest   uint                     // smallest use count that has keys
+}
+
+func newLFU(capacity int) *lfu {
+	return &lfu{capacity: capacity, byCount: make(map[uint]*list.List), at: make(map[string]*list.Element)}
+}
+
+// place puts the item at the newest end of the list for its count.
+func (p *lfu) place(item *lfuItem) {
+	if p.byCount[item.count] == nil {
+		p.byCount[item.count] = list.New()
+	}
+	p.at[item.key] = p.byCount[item.count].PushFront(item)
+}
+
+// unplace takes the key out of its list and drops the list if it is now empty.
+func (p *lfu) unplace(key string) *lfuItem {
+	item := p.at[key].Value.(*lfuItem)
+	l := p.byCount[item.count]
+	l.Remove(p.at[key])
+	if l.Len() == 0 {
+		delete(p.byCount, item.count)
+	}
+	delete(p.at, key)
+	return item
+}
+
+// findLowest recomputes `lowest` (needed after a delete or an eviction).
+func (p *lfu) findLowest() {
+	p.lowest = 0
+	for count := range p.byCount {
+		if p.lowest == 0 || count < p.lowest {
+			p.lowest = count
+		}
+	}
+}
+
+func (p *lfu) hit(key string) {
+	item := p.unplace(key)
+	item.count++ // used once more: move up one list
+	p.place(item)
+	p.findLowest()
+}
+
+func (p *lfu) admit(key string) (victim string, evicted bool) {
+	if len(p.at) >= p.capacity {
+		victim, evicted = p.byCount[p.lowest].Back().Value.(*lfuItem).key, true
+		p.unplace(victim)
+	}
+	p.place(&lfuItem{key: key, count: 1}) // a new key has been used once
+	p.lowest = 1
+	return
+}
+
+func (p *lfu) forget(key string) {
+	p.unplace(key)
+	p.findLowest()
+}
+
+func (p *lfu) dump() []Entry {
+	counts := make([]int, 0, len(p.byCount))
+	for count := range p.byCount {
+		counts = append(counts, int(count))
+	}
+	sort.Ints(counts)
+	out := make([]Entry, 0, len(p.at))
+	for _, count := range counts {
+		for e := p.byCount[uint(count)].Back(); e != nil; e = e.Prev() { // oldest first
+			out = append(out, Entry{Key: e.Value.(*lfuItem).key, Freq: uint(count)})
+		}
+	}
+	return out
+}
+
+// ======================================================================
+// PART 4 - LRFU - Least Recently AND Frequently Used   (bonus)
+//
+// One number per key mixes both ideas: the CRF score (Combined Recency and
+// Frequency). Every use adds 1, but older uses fade away over time:
+//
+//	score_now = 1 + score_before * 0.5 ^ (lambda * time_since_last_use)
+//
+// Evict the key with the LOWEST score right now.
+//
+//	lambda -> 0 : nothing fades, so it counts uses            = LFU
+//	lambda -> 1 : only the latest use matters                 = LRU
+//
+// "Time" is a counter that goes up by one on every use or insert.
+// Finding the victim scans all keys (O(n)): slower, but easy to read.
+// ======================================================================
+
+const lrfuLambda = 0.1 // in between: recent uses count more, old ones fade slowly
+
+type lrfuItem struct {
+	key   string
+	score float64 // CRF as it was at time `last`
+	last  uint64  // time of the last use
+}
+
+type lrfu struct {
+	capacity int
+	clock    uint64
+	items    map[string]*lrfuItem
+}
+
+func newLRFU(capacity int) *lrfu {
+	return &lrfu{capacity: capacity, items: make(map[string]*lrfuItem)}
+}
+
+// scoreNow is the item's CRF right now: its old score, faded by the time passed.
+func (p *lrfu) scoreNow(it *lrfuItem) float64 {
+	return it.score * math.Pow(0.5, lrfuLambda*float64(p.clock-it.last))
+}
+
+func (p *lrfu) hit(key string) {
+	p.clock++
+	it := p.items[key]
+	it.score = 1 + p.scoreNow(it) // fade the old uses, add this one
+	it.last = p.clock
+}
+
+// ranked returns all items, lowest score first (tie: used longest ago first).
+func (p *lrfu) ranked() []*lrfuItem {
+	all := make([]*lrfuItem, 0, len(p.items))
+	for _, it := range p.items {
+		all = append(all, it)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		a, b := p.scoreNow(all[i]), p.scoreNow(all[j])
+		if a != b {
+			return a < b
+		}
+		return all[i].last < all[j].last
+	})
+	return all
+}
+
+func (p *lrfu) admit(key string) (victim string, evicted bool) {
+	p.clock++
+	if len(p.items) >= p.capacity {
+		victim, evicted = p.ranked()[0].key, true
+		delete(p.items, victim)
+	}
+	p.items[key] = &lrfuItem{key: key, score: 1, last: p.clock}
+	return
+}
+
+func (p *lrfu) forget(key string) { delete(p.items, key) }
+
+func (p *lrfu) dump() []Entry {
+	out := make([]Entry, 0, len(p.items))
+	for _, it := range p.ranked() {
+		out = append(out, Entry{Key: it.key, Freq: uint(math.Round(p.scoreNow(it) * 100))})
+	}
+	return out
+}
+
+// ======================================================================
+// PART 5 - 2Q - Two Queues   (bonus)
+//
+// A key must prove itself before it gets a safe place, so one big scan of
+// never-repeated keys cannot flush the useful ones (LRU's weakness).
+//
+//	in    FIFO probation queue: every new key starts here        (1/4 of the space)
+//	main  LRU list: keys that came back after leaving `in`
+//	ghost remembers the KEYS (no values) that left `in` recently
+//
+// A new key that is in `ghost` was evicted too early, so it goes straight to
+// `main`. Eviction takes the oldest of `in` when `in` is over its share,
+// otherwise the least recently used of `main`.
+// ======================================================================
+
+type twoQSlot struct {
+	el    *list.Element
+	queue *list.List // the queue the key is in
+}
+
+type twoQ struct {
+	capacity, inShare, ghostMax int
+	in, main, ghost             *list.List // front = newest
+	at                          map[string]*twoQSlot
+	ghostAt                     map[string]*list.Element
+}
+
+func newTwoQ(capacity int) *twoQ {
+	return &twoQ{
+		capacity: capacity,
+		inShare:  max(1, capacity/4),
+		ghostMax: max(1, capacity/2),
+		in:       list.New(), main: list.New(), ghost: list.New(),
+		at: make(map[string]*twoQSlot), ghostAt: make(map[string]*list.Element),
+	}
+}
+
+func (p *twoQ) hit(key string) {
+	if s := p.at[key]; s.queue == p.main {
+		p.main.MoveToFront(s.el) // main is LRU; `in` is FIFO, so a hit there changes nothing
+	}
+}
+
+// victimQueue is where the next eviction would come from.
+func (p *twoQ) victimQueue() *list.List {
+	if p.in.Len() > p.inShare || p.main.Len() == 0 {
+		return p.in
+	}
+	return p.main
+}
+
+func (p *twoQ) admit(key string) (victim string, evicted bool) {
+	_, wasGhost := p.ghostAt[key]
+	if wasGhost {
+		p.ghost.Remove(p.ghostAt[key])
+		delete(p.ghostAt, key)
+	}
+	if len(p.at) >= p.capacity {
+		q := p.victimQueue()
+		victim, evicted = q.Back().Value.(string), true
+		p.forget(victim)
+		if q == p.in { // remember it, in case it comes back soon
+			p.ghostAt[victim] = p.ghost.PushFront(victim)
+			if p.ghost.Len() > p.ghostMax {
+				p.dropGhost(p.ghost.Back())
+			}
+		}
+	}
+	q := p.in
+	if wasGhost {
+		q = p.main // it came back: it deserves the main queue
+	}
+	p.at[key] = &twoQSlot{el: q.PushFront(key), queue: q}
+	return
+}
+
+func (p *twoQ) dropGhost(el *list.Element) {
+	delete(p.ghostAt, p.ghost.Remove(el).(string))
+}
+
+func (p *twoQ) forget(key string) {
+	s := p.at[key]
+	s.queue.Remove(s.el)
+	delete(p.at, key)
+}
+
+func (p *twoQ) dump() []Entry {
+	first := p.victimQueue() // the queue the next victim comes from is listed first
+	second := p.main
+	if first == p.main {
+		second = p.in
+	}
+	var out []Entry
+	for _, q := range []*list.List{first, second} {
+		badge := uint(1)
+		if q == p.main {
+			badge = 2
+		}
+		for e := q.Back(); e != nil; e = e.Prev() { // oldest first
+			out = append(out, Entry{Key: e.Value.(string), Freq: badge})
+		}
+	}
+	return out
+}
+
+// ======================================================================
+// PART 6 - ARC - Adaptive Replacement Cache   (bonus)
+//
+// Two LRU lists share the cache, and the split between them ADAPTS:
+//
+//	t1  keys seen ONCE recently          (recency)
+//	t2  keys seen at least TWICE         (frequency)
+//	b1  ghosts: keys recently evicted from t1 (keys only, no values)
+//	b2  ghosts: keys recently evicted from t2
+//
+// `target` is how many places t1 should get. A ghost hit is a hint that we
+// evicted the wrong side: a hit in b1 means "recency deserves more room"
+// (target grows), a hit in b2 means "frequency deserves more room" (target
+// shrinks). So ARC tunes itself between LRU-like and LFU-like behaviour.
+// ======================================================================
+
+type arcSlot struct {
+	el   *list.Element
+	list *list.List // t1, t2, b1 or b2
+}
+
+type arc struct {
+	capacity, target int
+	t1, t2, b1, b2   *list.List          // front = newest
+	where            map[string]*arcSlot // every key we know, ghosts included
+}
+
+func newARC(capacity int) *arc {
+	return &arc{
+		capacity: capacity,
+		t1:       list.New(), t2: list.New(), b1: list.New(), b2: list.New(),
+		where: make(map[string]*arcSlot),
+	}
+}
+
+// moveToFront puts key at the newest end of list `to` (adding it if unknown).
+func (p *arc) moveToFront(key string, to *list.List) {
+	p.remove(key)
+	p.where[key] = &arcSlot{el: to.PushFront(key), list: to}
+}
+
+func (p *arc) remove(key string) {
+	if s := p.where[key]; s != nil {
+		s.list.Remove(s.el)
+		delete(p.where, key)
+	}
+}
+
+// dropOldest forgets the oldest key of a list and returns it.
+func (p *arc) dropOldest(l *list.List) string {
+	key := l.Back().Value.(string)
+	p.remove(key)
+	return key
+}
+
+func (p *arc) resident() int { return p.t1.Len() + p.t2.Len() }
+
+// takeFromT1 says which list gives up a key: t1 if it is over its target.
+func (p *arc) takeFromT1(newKeyWasInB2 bool) bool {
+	t1 := p.t1.Len()
+	if p.t2.Len() == 0 {
+		return true
+	}
+	return t1 >= 1 && (t1 > p.target || (newKeyWasInB2 && t1 == p.target))
+}
+
+// makeRoom evicts one resident key and keeps its name as a ghost.
+func (p *arc) makeRoom(newKeyWasInB2 bool) (victim string, evicted bool) {
+	if p.resident() < p.capacity {
+		return "", false
+	}
+	if p.takeFromT1(newKeyWasInB2) {
+		victim = p.dropOldest(p.t1)
+		p.moveToFront(victim, p.b1)
+	} else {
+		victim = p.dropOldest(p.t2)
+		p.moveToFront(victim, p.b2)
+	}
+	return victim, true
+}
+
+func (p *arc) hit(key string) { p.moveToFront(key, p.t2) } // seen again: frequent
+
+func (p *arc) admit(key string) (victim string, evicted bool) {
+	switch s := p.where[key]; {
+	case s != nil && s.list == p.b1: // ghost hit: we evicted it too soon from t1
+		p.target = min(p.capacity, p.target+max(p.b2.Len()/p.b1.Len(), 1))
+		victim, evicted = p.makeRoom(false)
+		p.moveToFront(key, p.t2)
+	case s != nil && s.list == p.b2: // ghost hit: we evicted it too soon from t2
+		p.target = max(0, p.target-max(p.b1.Len()/p.b2.Len(), 1))
+		victim, evicted = p.makeRoom(true)
+		p.moveToFront(key, p.t2)
+	default: // never seen (or forgotten)
+		total := p.t1.Len() + p.t2.Len() + p.b1.Len() + p.b2.Len()
+		if p.t1.Len()+p.b1.Len() == p.capacity {
+			if p.t1.Len() < p.capacity {
+				p.dropOldest(p.b1)
+				victim, evicted = p.makeRoom(false)
+			} else { // t1 fills the whole cache and has no ghosts: plain eviction
+				victim, evicted = p.dropOldest(p.t1), true
+			}
+		} else if total >= p.capacity {
+			if total == 2*p.capacity {
+				p.dropOldest(p.b2)
+			}
+			victim, evicted = p.makeRoom(false)
+		}
+		p.moveToFront(key, p.t1)
+	}
+	return
+}
+
+func (p *arc) forget(key string) { p.remove(key) }
+
+func (p *arc) dump() []Entry {
+	first, second := p.t2, p.t1
+	if p.takeFromT1(false) {
+		first, second = p.t1, p.t2
+	}
+	var out []Entry
+	for _, l := range []*list.List{first, second} {
+		badge := uint(1)
+		if l == p.t2 {
+			badge = 2
+		}
+		for e := l.Back(); e != nil; e = e.Prev() { // oldest first
+			out = append(out, Entry{Key: e.Value.(string), Freq: badge})
+		}
+	}
+	return out
+}
+
+// ======================================================================
+// PART 7 - PROTOCOL + DAEMON
+//
+// The daemon holds ONE Cache and talks to clients over a Unix socket with
+// a text protocol, one line per request, one line per reply:
+//
+//	GET k        -> HIT <value> | MISS <value>   (a miss reads the backend and stores it: read-through)
+//	SET k v      -> OK
+//	DEL k        -> OK | NOTFOUND
+//	STATS        -> hits=.. misses=.. evictions=.. size=a/b policy=.. saved_ms=..
+//	DUMP         -> key:badge key:badge ...      (next victim first)
+//	SUBSCRIBE    -> OK, then the server pushes "EVT <type> <key>" lines
+//	QUIT         -> OK, then the server closes the connection
+//	anything bad -> ERR <why>
+//
+// Concurrency: one goroutine per client reads lines; ONE mutex protects the
+// Cache (it is not thread-safe); one writer goroutine per client sends the
+// replies, so a slow client can never block the cache.
+// ======================================================================
+
+const (
+	maxKeyLen   = 64
+	maxValueLen = 1024
+	maxLineLen  = maxKeyLen + maxValueLen + 64
+)
+
+type command struct {
+	verb, key, value string
+	err              string // set when the line is bad
+}
+
+// parse turns one line into a command. Values may contain spaces.
+func parse(line string) command {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return command{err: "empty command"}
+	}
+	if len(line) >= maxLineLen {
+		return command{err: "line too long"}
+	}
+	fields := strings.SplitN(line, " ", 2)
+	verb := strings.ToUpper(fields[0])
+	rest := ""
+	if len(fields) == 2 {
+		rest = strings.TrimSpace(fields[1])
+	}
+	switch verb {
+	case "STATS", "DUMP", "SUBSCRIBE", "QUIT":
+		if rest != "" {
+			return command{err: "this command takes no arguments"}
+		}
+		return command{verb: verb}
+	case "GET", "SET", "DEL":
+	default:
+		return command{err: "unknown command"}
+	}
+	if rest == "" {
+		return command{err: "missing key"}
+	}
+	kv := strings.SplitN(rest, " ", 2)
+	key, value := kv[0], ""
+	if len(kv) == 2 {
+		value = strings.TrimSpace(kv[1])
+	}
+	switch {
+	case len(key) > maxKeyLen:
+		return command{err: "key too long (max 64)"}
+	case verb == "SET" && value == "":
+		return command{err: "missing value"}
+	case verb == "SET" && len(value) > maxValueLen:
+		return command{err: "value too long (max 1024)"}
+	case verb != "SET" && value != "":
+		return command{err: "too many arguments"}
+	}
+	return command{verb: verb, key: key, value: value}
+}
+
+// execute runs one command on a cache and returns the one-line reply.
+// The daemon (this part) and the web bridge (part 9) both use it, so they speak the same protocol.
+func execute(c *Cache, cmd command) string {
+	if cmd.err != "" {
+		return "ERR " + cmd.err
+	}
+	switch cmd.verb {
+	case "GET":
+		if v, ok := c.Get(cmd.key); ok {
+			return "HIT " + v
+		}
+		v := fetch(cmd.key) // miss: read-through
+		c.Set(cmd.key, v)
+		return "MISS " + v
+	case "SET":
+		c.Set(cmd.key, cmd.value)
+		return "OK"
+	case "DEL":
+		if c.Delete(cmd.key) {
+			return "OK"
+		}
+		return "NOTFOUND"
+	case "STATS":
+		s := c.stats
+		return fmt.Sprintf("hits=%d misses=%d evictions=%d size=%d/%d policy=%s saved_ms=%d",
+			s.Hits, s.Misses, s.Evictions, len(c.values), c.capacity, c.name, s.Hits*BackendLatencyMS)
+	case "DUMP":
+		parts := []string{}
+		for _, e := range c.Dump() {
+			parts = append(parts, fmt.Sprintf("%s:%d", e.Key, e.Freq))
+		}
+		return strings.Join(parts, " ")
+	case "SUBSCRIBE", "QUIT":
+		return "OK" // the server acts on these itself
+	}
+	return "ERR unknown command"
+}
+
+type client struct {
+	conn       net.Conn
+	out        chan string // lines waiting to be written; closed when the client is gone
+	subscribed bool
+	closed     bool
+}
+
+type daemon struct {
+	mu      sync.Mutex // guards the cache AND the client set
+	cache   *Cache
+	clients map[*client]bool
+	ln      net.Listener
+}
+
+// send queues a line for a client. Caller holds d.mu. A client that cannot keep up is dropped.
+func (d *daemon) send(c *client, line string) {
+	if c.closed {
+		return
+	}
+	select {
+	case c.out <- line:
+	default:
+		d.drop(c)
+	}
+}
+
+// drop removes a client. Caller holds d.mu. Closing `out` ends its writer goroutine.
+func (d *daemon) drop(c *client) {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	delete(d.clients, c)
+	close(c.out)
+}
+
+// serve listens on a Unix socket until the process gets SIGINT/SIGTERM.
+func serve(path string, c *Cache) error {
+	if conn, err := net.Dial("unix", path); err == nil { // somebody answers: refuse to steal the socket
+		conn.Close()
+		return fmt.Errorf("a daemon is already running on %s", path)
+	}
+	os.Remove(path) // stale file from a crashed run
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() { <-sig; ln.Close() }()
+	fmt.Printf("cached: policy=%s capacity=%d socket=%s\n", c.name, c.capacity, path)
+	runDaemon(ln, c)
+	os.Remove(path)
+	return nil
+}
+
+// runDaemon accepts clients until the listener is closed.
+func runDaemon(ln net.Listener, c *Cache) {
+	d := &daemon{cache: c, clients: map[*client]bool{}, ln: ln}
+	c.listener = func(ev, key string) { // runs inside Get/Set/Delete, so d.mu is already held
+		for cl := range d.clients {
+			if cl.subscribed {
+				d.send(cl, "EVT "+ev+" "+key)
+			}
+		}
+	}
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go d.handle(conn)
+	}
+}
+
+// handle is the goroutine of one client.
+func (d *daemon) handle(conn net.Conn) {
+	cl := &client{conn: conn, out: make(chan string, 256)}
+	d.mu.Lock()
+	d.clients[cl] = true
+	d.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() { // writer: the only goroutine that writes to this connection
+		w := bufio.NewWriter(conn)
+		for line := range cl.out {
+			w.WriteString(line + "\n")
+			if len(cl.out) == 0 {
+				w.Flush()
+			}
+		}
+		w.Flush()
+		conn.Close()
+		close(done)
+	}()
+
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 4096), maxLineLen*2)
+	for sc.Scan() {
+		cmd := parse(sc.Text())
+		d.mu.Lock()
+		reply := execute(d.cache, cmd)
+		if cmd.err == "" && cmd.verb == "SUBSCRIBE" {
+			cl.subscribed = true
+		}
+		d.send(cl, reply)
+		quit := cmd.err == "" && cmd.verb == "QUIT"
+		if quit {
+			d.drop(cl) // reply is already queued; the writer flushes it, then closes
+		}
+		d.mu.Unlock()
+		if quit {
+			break
+		}
+	}
+	d.mu.Lock()
+	d.drop(cl)
+	d.mu.Unlock()
+	<-done
+}
+
+// ask is the tiny client used by `ctl` and `load`: one line out, one line back.
+func ask(conn net.Conn, r *bufio.Reader, line string) (string, error) {
+	if _, err := conn.Write([]byte(line + "\n")); err != nil {
+		return "", err
+	}
+	reply, err := r.ReadString('\n')
+	return strings.TrimRight(reply, "\r\n"), err
+}
+
+func ctl(path string, args []string) int {
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot connect to %s (is the daemon running?)\n", path)
+		return 1
+	}
+	defer conn.Close()
+	reply, err := ask(conn, bufio.NewReader(conn), strings.Join(args, " "))
+	if err != nil && reply == "" {
+		fmt.Fprintln(os.Stderr, "no reply:", err)
+		return 1
+	}
+	fmt.Println(reply)
+	if strings.HasPrefix(reply, "ERR") {
+		return 1
+	}
+	return 0
+}
+
+// ======================================================================
+// PART 8 - WORKLOAD GENERATOR + BENCHMARK + LOAD GENERATOR
+//
+// To compare algorithms fairly they must see the SAME requests. This is a
+// deterministic generator: same seed => same stream on every machine (and
+// the same numbers as the C and Rust versions).
+//
+//	uniform  every key equally likely
+//	zipf     a few keys are very popular (key i has weight 1/(i+1))  = real life
+//	scan     0,1,2,...,keys-1,0,1,...  every key once, in order      = LRU's nightmare
+//	shift    zipf, but the hot keys MOVE every `shiftEvery` requests = tests adaptation
+// ======================================================================
+
+var patterns = []string{"uniform", "zipf", "scan", "shift"}
+
+type Workload struct {
+	pattern    string
+	keys       int
+	shiftEvery int
+	made       int
+	rng        uint64
+	cumulative []float64 // running totals of 1/(i+1), for picking a zipf key
+}
+
+func newWorkload(pattern string, keys int, seed uint64, shiftEvery int) *Workload {
+	if shiftEvery < 1 {
+		shiftEvery = 1
+	}
+	if seed == 0 {
+		seed = 1 // xorshift must never start at 0
+	}
+	w := &Workload{pattern: pattern, keys: keys, shiftEvery: shiftEvery, rng: seed}
+	total := 0.0
+	for i := 0; i < keys; i++ {
+		total += 1.0 / float64(i+1)
+		w.cumulative = append(w.cumulative, total)
+	}
+	return w
+}
+
+// next is xorshift64: 3 shifts and 3 xors give a decent random stream.
+func (w *Workload) next() uint64 {
+	x := w.rng
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	w.rng = x
+	return x
+}
+
+// zipfPick draws a number in [0,total) and binary-searches the first running total >= it.
+func (w *Workload) zipfPick() int {
+	target := float64(w.next()>>11) / 9007199254740992.0 * w.cumulative[w.keys-1] // 2^53
+	lo, hi := 0, w.keys-1
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if w.cumulative[mid] >= target {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
+}
+
+// Next returns the next key number.
+func (w *Workload) Next() int {
+	n := w.made
+	w.made++
+	switch w.pattern {
+	case "uniform":
+		return int(w.next() % uint64(w.keys))
+	case "scan":
+		return n % w.keys
+	case "shift":
+		key := w.zipfPick()
+		if (n/w.shiftEvery)%2 == 1 {
+			key = (key + w.keys/2) % w.keys
+		}
+		return key
+	}
+	return w.zipfPick()
+}
+
+// runBench plays `requests` requests on a fresh cache like the daemon does
+// (GET; on a miss, SET) and returns the hit count.
+func runBench(policy, pattern string, capacity, keys, requests int) int {
+	c, _ := newCache(capacity, policy)
+	w := newWorkload(pattern, keys, 42, 300)
+	for i := 0; i < requests; i++ {
+		execute(c, command{verb: "GET", key: fmt.Sprintf("key%d", w.Next())})
+	}
+	return int(c.stats.Hits)
+}
+
+func bench() {
+	fmt.Printf("hit rate, capacity 16, 60 keys, 2000 requests (higher is better)\n\n%-9s", "")
+	for _, p := range Policies {
+		fmt.Printf("%8s", p)
+	}
+	fmt.Println()
+	for _, pat := range patterns {
+		fmt.Printf("%-9s", pat)
+		for _, p := range Policies {
+			fmt.Printf("%7.1f%%", float64(runBench(p, pat, 16, 60, 2000))/20)
+		}
+		fmt.Println()
+	}
+}
+
+// load sends n GETs of a pattern to a running daemon, then prints its STATS.
+func load(path, pattern string, n int) int {
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cannot connect to", path)
+		return 1
+	}
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	w := newWorkload(pattern, 60, 42, 300)
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		if _, err := ask(conn, r, fmt.Sprintf("GET key%d", w.Next())); err != nil {
+			fmt.Fprintln(os.Stderr, "daemon went away:", err)
+			return 1
+		}
+	}
+	stats, _ := ask(conn, r, "STATS")
+	fmt.Printf("%d requests in %v\n%s\n", n, time.Since(start).Round(time.Millisecond), stats)
+	return 0
+}
+
+// ======================================================================
+// PART 9 - WEB BRIDGE: HTTP API + SERVER-SENT EVENTS + SELF-TEST
+//
+// The browser cannot open a Unix socket, so the bridge sits in between.
+// It keeps one Cache per policy, feeds ALL of them the same workload, and
+// shows the result as JSON:
+//
+//	GET  /api/health   {"ok":true}
+//	GET  /api/state    everything the page draws (see State)
+//	POST /api/config   {"running":bool,"pattern":..,"keys":1..500,"rate":0.5..200,"capacity":1..200}
+//	POST /api/step     {"n":1..5000}  run n workload requests right now
+//	POST /api/cmd      {"line":"GET a","target":"both"|"lru"|...}  a protocol line, sent to one or all caches
+//	POST /api/reset    empty the caches, restart the workload
+//	GET  /api/events   Server-Sent Events: "evt" per cache event, "state" every 500 ms
+//	GET  /             the web page
+//
+// One mutex protects everything. A ticker goroutine sends `rate` requests/second.
+// (Here the caches live inside the process and are driven through the same
+// execute() as the daemon; the full project spawns one real daemon per policy.)
+// ======================================================================
+
+type lastEvent struct {
+	Type string `json:"type"`
+	Key  string `json:"key"`
+}
+
+type Side struct {
+	Name      string     `json:"name"`
+	Hits      uint64     `json:"hits"`
+	Misses    uint64     `json:"misses"`
+	Evictions uint64     `json:"evictions"`
+	Size      int        `json:"size"`
+	Capacity  int        `json:"capacity"`
+	Policy    string     `json:"policy"`
+	SavedMs   uint64     `json:"saved_ms"`
+	Dump      []Entry    `json:"dump"`
+	Last      *lastEvent `json:"last"`
+}
+
+type State struct {
+	Impl     string  `json:"impl"`
+	Running  bool    `json:"running"`
+	Pattern  string  `json:"pattern"`
+	Keys     int     `json:"keys"`
+	Rate     float64 `json:"rate"`
+	Capacity int     `json:"capacity"`
+	Seq      int64   `json:"seq"`
+	Sent     int64   `json:"sent"`
+	Sides    []Side  `json:"sides"`
+}
+
+type Bridge struct {
+	mu       sync.Mutex
+	page     []byte
+	caches   []*Cache // same order as Policies
+	wl       *Workload
+	last     map[string]*lastEvent
+	subs     map[chan string]bool // SSE clients
+	running  bool
+	pattern  string
+	keys     int
+	capacity int
+	rate     float64
+	seq      int64 // event counter
+	sent     int64 // workload requests so far
+	done     chan struct{}
+}
+
+const maxBurst = 5000
+
+func newBridge(page []byte) *Bridge {
+	b := &Bridge{page: page, subs: map[chan string]bool{}, done: make(chan struct{}),
+		running: true, pattern: "zipf", keys: 60, capacity: 16, rate: 10}
+	b.build()
+	return b
+}
+
+// build makes fresh caches and a fresh workload. Caller holds b.mu (or nobody shares b yet).
+func (b *Bridge) build() {
+	b.caches = nil
+	b.last = map[string]*lastEvent{}
+	for _, name := range Policies {
+		c, _ := newCache(b.capacity, name)
+		name := name
+		c.listener = func(ev, key string) { // runs inside cache calls: b.mu is held
+			b.seq++
+			b.last[name] = &lastEvent{ev, key}
+			msg, _ := json.Marshal(map[string]any{"seq": b.seq, "side": name, "type": ev, "key": key})
+			b.publish("event: evt\ndata: " + string(msg) + "\n\n")
+		}
+		b.caches = append(b.caches, c)
+	}
+	b.wl = newWorkload(b.pattern, b.keys, 42, 20)
+}
+
+// publish hands a message to every SSE client; one that is too slow just misses it.
+func (b *Bridge) publish(msg string) {
+	for ch := range b.subs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (b *Bridge) state() State {
+	st := State{Impl: "go", Running: b.running, Pattern: b.pattern, Keys: b.keys, Rate: b.rate,
+		Capacity: b.capacity, Seq: b.seq, Sent: b.sent}
+	for _, c := range b.caches {
+		st.Sides = append(st.Sides, Side{Name: c.name, Hits: c.stats.Hits, Misses: c.stats.Misses,
+			Evictions: c.stats.Evictions, Size: len(c.values), Capacity: c.capacity, Policy: c.name,
+			SavedMs: c.stats.Hits * BackendLatencyMS, Dump: c.Dump(), Last: b.last[c.name]})
+	}
+	return st
+}
+
+func stateMsg(st State) string {
+	data, _ := json.Marshal(st)
+	return "event: state\ndata: " + string(data) + "\n\n"
+}
+
+// step sends n workload requests to every cache. Caller holds b.mu.
+func (b *Bridge) step(n int) {
+	for i := 0; i < n; i++ {
+		cmd := command{verb: "GET", key: fmt.Sprintf("key%d", b.wl.Next())}
+		for _, c := range b.caches {
+			execute(c, cmd)
+		}
+		b.sent++
+	}
+}
+
+// loop is the heartbeat: `rate` requests/second while running, and a state push every 500 ms.
+func (b *Bridge) loop() {
+	tick := time.NewTicker(40 * time.Millisecond)
+	defer tick.Stop()
+	last, acc, sinceState := time.Now(), 0.0, time.Duration(0)
+	for {
+		select {
+		case <-b.done:
+			return
+		case now := <-tick.C:
+			dt := min(now.Sub(last), 250*time.Millisecond)
+			last = now
+			b.mu.Lock()
+			if b.running {
+				acc += b.rate * dt.Seconds()
+				n := min(int(acc), 25)
+				acc -= float64(int(acc))
+				b.step(n)
+			}
+			if sinceState += dt; sinceState >= 500*time.Millisecond {
+				sinceState = 0
+				b.publish(stateMsg(b.state()))
+			}
+			b.mu.Unlock()
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// route makes a handler that only accepts one HTTP method and turns a panic into a 500.
+func route(method string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recover() != nil {
+				writeErr(w, 500, "internal error")
+			}
+		}()
+		if r.Method != method {
+			w.Header().Set("Allow", method)
+			writeErr(w, 405, "method not allowed")
+			return
+		}
+		h(w, r)
+	}
+}
+
+func body(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil {
+		writeErr(w, 413, "request body too large (max 4 KB)")
+		return nil, false
+	}
+	return data, true
+}
+
+func (b *Bridge) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/health", route("GET", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"ok": true, "impl": "go"})
+	}))
+	mux.HandleFunc("/api/state", route("GET", func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		writeJSON(w, 200, b.state())
+	}))
+	mux.HandleFunc("/api/config", route("POST", b.handleConfig))
+	mux.HandleFunc("/api/step", route("POST", b.handleStep))
+	mux.HandleFunc("/api/cmd", route("POST", b.handleCmd))
+	mux.HandleFunc("/api/reset", route("POST", func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.build()
+		b.sent = 0
+		writeJSON(w, 200, b.state())
+	}))
+	mux.HandleFunc("/api/events", route("GET", b.handleEvents))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			writeErr(w, 404, "not found")
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(b.page)
+	})
+	return mux
+}
+
+// handleConfig validates every field first, then applies them all (all or nothing).
+func (b *Bridge) handleConfig(w http.ResponseWriter, r *http.Request) {
+	data, ok := body(w, r)
+	if !ok {
+		return
+	}
+	var raw map[string]json.RawMessage
+	if len(strings.TrimSpace(string(data))) > 0 && (json.Unmarshal(data, &raw) != nil || raw == nil) {
+		writeErr(w, 400, "body must be a JSON object")
+		return
+	}
+	var (
+		running        *bool
+		pattern        *string
+		keys, capacity *int
+		rate           *float64
+	)
+	for k, v := range raw {
+		var err error
+		switch k {
+		case "running":
+			running = new(bool)
+			err = json.Unmarshal(v, running)
+		case "pattern":
+			pattern = new(string)
+			if err = json.Unmarshal(v, pattern); err == nil && !contains(patterns, *pattern) {
+				err = fmt.Errorf("bad pattern")
+			}
+		case "keys":
+			keys = new(int)
+			if err = json.Unmarshal(v, keys); err == nil && (*keys < 1 || *keys > 500) {
+				err = fmt.Errorf("range")
+			}
+		case "capacity":
+			capacity = new(int)
+			if err = json.Unmarshal(v, capacity); err == nil && (*capacity < 1 || *capacity > 200) {
+				err = fmt.Errorf("range")
+			}
+		case "rate":
+			rate = new(float64)
+			if err = json.Unmarshal(v, rate); err == nil && !(*rate >= 0.5 && *rate <= 200) {
+				err = fmt.Errorf("range")
+			}
+		default:
+			writeErr(w, 400, "unknown field "+k)
+			return
+		}
+		if err != nil {
+			writeErr(w, 400, "bad value for "+k+" (pattern: uniform|zipf|scan|shift, keys 1-500, capacity 1-200, rate 0.5-200)")
+			return
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rebuild, newStream := false, false
+	if running != nil {
+		b.running = *running
+	}
+	if rate != nil {
+		b.rate = *rate
+	}
+	if capacity != nil && *capacity != b.capacity {
+		b.capacity, rebuild = *capacity, true // the caches must be rebuilt
+	}
+	if pattern != nil && *pattern != b.pattern {
+		b.pattern, newStream = *pattern, true
+	}
+	if keys != nil && *keys != b.keys {
+		b.keys, newStream = *keys, true
+	}
+	if rebuild {
+		b.build()
+		b.sent = 0
+	} else if newStream {
+		b.wl = newWorkload(b.pattern, b.keys, 42, 20)
+	}
+	writeJSON(w, 200, b.state())
+}
+
+func (b *Bridge) handleStep(w http.ResponseWriter, r *http.Request) {
+	data, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+	var req struct{ N int }
+	if len(strings.TrimSpace(string(data))) > 0 && json.Unmarshal(data, &req) != nil {
+		writeErr(w, 400, "bad json")
+		return
+	}
+	if req.N == 0 {
+		req.N = 1
+	}
+	if req.N < 1 || req.N > maxBurst {
+		writeErr(w, 400, "n must be 1..5000")
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.step(req.N)
+	writeJSON(w, 200, b.state())
+}
+
+func (b *Bridge) handleCmd(w http.ResponseWriter, r *http.Request) {
+	data, ok := body(w, r)
+	if !ok {
+		return
+	}
+	var req struct{ Line, Target string }
+	if json.Unmarshal(data, &req) != nil {
+		writeErr(w, 400, `body must be {"line":...,"target":...}`)
+		return
+	}
+	line := strings.TrimSpace(req.Line)
+	if line == "" || strings.ContainsAny(line, "\r\n") {
+		writeErr(w, 400, "line must be one non-empty line")
+		return
+	}
+	cmd := parse(line)
+	if cmd.verb == "QUIT" || cmd.verb == "SUBSCRIBE" {
+		writeErr(w, 400, cmd.verb+" is not allowed here")
+		return
+	}
+	if req.Target == "" || req.Target == "all" {
+		req.Target = "both"
+	}
+	if req.Target != "both" && !contains(Policies, req.Target) {
+		writeErr(w, 400, "target must be both or one of "+strings.Join(Policies, ", "))
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := map[string]string{}
+	for _, c := range b.caches {
+		if req.Target == "both" || req.Target == c.name {
+			out[c.name] = execute(c, cmd)
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+// handleEvents streams Server-Sent Events: each message is "event: NAME\ndata: JSON\n\n".
+func (b *Bridge) handleEvents(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, 500, "streaming not supported")
+		return
+	}
+	ch := make(chan string, 256)
+	b.mu.Lock()
+	b.subs[ch] = true
+	first := stateMsg(b.state())
+	b.mu.Unlock()
+	defer func() { b.mu.Lock(); delete(b.subs, ch); b.mu.Unlock() }()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(200)
+	io.WriteString(w, first)
+	fl.Flush()
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+	for {
+		var msg string
+		select {
+		case <-r.Context().Done():
+			return
+		case <-b.done:
+			return
+		case <-ping.C:
+			msg = ": ping\n\n"
+		case msg = <-ch:
+		}
+		if _, err := io.WriteString(w, msg); err != nil {
+			return
+		}
+		fl.Flush()
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// findPage looks for the web page next to the project (or at the -page path).
+func findPage(path string) []byte {
+	for _, p := range []string{path, "../../web/index.html", "go/web/index.html", "web/index.html"} {
+		if p == "" {
+			continue
+		}
+		if data, err := os.ReadFile(p); err == nil {
+			return data
+		}
+	}
+	return []byte("<h1>onefile</h1><p>page not found: pass -page FILE. The API still works at /api/state</p>")
+}
+
+// ----------------------------------------------------------------------
+// SELF-TEST: `go run . selftest`
+// ----------------------------------------------------------------------
+
+// golden[pattern][policy] = hits out of 2000 requests (capacity 16, 60 keys, seed 42).
+// The Go packages, the in-browser demo and the C/Rust twins must all print these.
+var golden = map[string]map[string]int{
+	"zipf":    {"lru": 1239, "lfu": 1397, "lrfu": 1269, "2q": 1290, "arc": 1291},
+	"scan":    {"lru": 0, "lfu": 0, "lrfu": 0, "2q": 0, "arc": 0},
+	"shift":   {"lru": 1228, "lfu": 1123, "lrfu": 1246, "2q": 1249, "arc": 1246},
+	"uniform": {"lru": 538, "lfu": 535, "lrfu": 541, "2q": 548, "arc": 537},
+}
+
+func selftest() int {
+	fails := 0
+	check := func(name string, ok bool, detail ...any) {
+		if ok {
+			fmt.Println("  ok   ", name)
+			return
+		}
+		fails++
+		fmt.Println("  FAIL ", name, fmt.Sprint(detail...))
+	}
+
+	// Parts 2-6: same hit counts as the Go packages / browser demo.
+	for _, pat := range patterns {
+		for _, pol := range Policies {
+			got := runBench(pol, pat, 16, 60, 2000)
+			check(fmt.Sprintf("golden %s/%s", pat, pol), got == golden[pat][pol], " got ", got, " want ", golden[pat][pol])
+		}
+	}
+
+	// Parts 1-6: invariants under random SET/GET/DEL.
+	for _, pol := range Policies {
+		c, _ := newCache(5, pol)
+		seed, bad := uint64(7), ""
+		for i := 0; i < 3000 && bad == ""; i++ {
+			seed = seed*6364136223846793005 + 1442695040888963407
+			k, op := fmt.Sprintf("k%d", (seed>>33)%12), (seed>>20)%3
+			switch op {
+			case 0:
+				c.Set(k, "v")
+			case 1:
+				c.Get(k)
+			default:
+				c.Delete(k)
+			}
+			keys := map[string]bool{}
+			for _, e := range c.Dump() {
+				keys[e.Key] = true
+			}
+			switch {
+			case len(c.values) > 5:
+				bad = "size over capacity"
+			case len(c.Dump()) != len(c.values) || len(keys) != len(c.values):
+				bad = "dump does not match the stored keys"
+			}
+		}
+		check("invariants "+pol, bad == "", bad)
+	}
+
+	// Part 7: parser and replies.
+	for line, want := range map[string]string{
+		"": "empty command", "FLY a": "unknown command", "GET": "missing key", "SET a": "missing value",
+		"STATS x": "this command takes no arguments", "GET a b": "too many arguments",
+	} {
+		check("parse "+strconv.Quote(line), parse(line).err == want, parse(line).err)
+	}
+	c, _ := newCache(2, "lru")
+	r := []string{execute(c, parse("SET a 1")), execute(c, parse("GET a")), execute(c, parse("GET b")), execute(c, parse("DEL zz"))}
+	check("protocol replies", strings.Join(r, "|") == "OK|HIT 1|MISS value-of-b|NOTFOUND", r)
+
+	// Part 7: a real daemon on a Unix socket, with SUBSCRIBE.
+	dir, _ := os.MkdirTemp("", "onefile")
+	defer os.RemoveAll(dir)
+	sock := dir + "/s"
+	ln, err := net.Listen("unix", sock)
+	check("daemon listens", err == nil, err)
+	if err == nil {
+		dc, _ := newCache(2, "lru")
+		go runDaemon(ln, dc)
+		a, _ := net.Dial("unix", sock)
+		ra := bufio.NewReader(a)
+		sub, _ := net.Dial("unix", sock)
+		rs := bufio.NewReader(sub)
+		ask(sub, rs, "SUBSCRIBE")
+		ask(a, ra, "SET x 1")
+		ask(a, ra, "GET x")
+		evt1, _ := rs.ReadString('\n')
+		evt2, _ := rs.ReadString('\n')
+		check("subscriber got events", evt1 == "EVT insert x\n" && evt2 == "EVT hit x\n", evt1, evt2)
+		quit, _ := ask(a, ra, "QUIT")
+		_, rerr := ra.ReadString('\n')
+		check("QUIT closes the connection", quit == "OK" && rerr != nil, quit, rerr)
+		a.Close()
+		sub.Close()
+		ln.Close()
+	}
+
+	// Part 8: the generator is deterministic.
+	w1, w2 := newWorkload("zipf", 60, 42, 300), newWorkload("zipf", 60, 42, 300)
+	same := true
+	for i := 0; i < 500; i++ {
+		same = same && w1.Next() == w2.Next()
+	}
+	check("workload is deterministic", same)
+
+	// Part 9: the HTTP API.
+	b := newBridge([]byte("<html></html>"))
+	b.running = false
+	srv := httptest.NewServer(b.handler())
+	defer srv.Close()
+	post := func(path, payload string) (int, map[string]any) {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(payload))
+		if err != nil {
+			return 0, nil
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		json.NewDecoder(resp.Body).Decode(&m)
+		return resp.StatusCode, m
+	}
+	code, st := post("/api/step", `{"n":250}`)
+	sides, _ := st["sides"].([]any)
+	check("step 250 -> 5 sides, sent 250", code == 200 && len(sides) == 5 && st["sent"] == float64(250), code, st["sent"])
+	allSum := len(sides) == 5
+	for _, s := range sides {
+		m := s.(map[string]any)
+		allSum = allSum && m["hits"].(float64)+m["misses"].(float64) == 250
+	}
+	check("every side saw 250 requests", allSum)
+	for _, badBody := range []string{`{"n":-1}`, `{"n":5001}`, `{"n":"x"}`, `nope`} {
+		code, _ := post("/api/step", badBody)
+		check("step rejects "+badBody, code == 400, code)
+	}
+	code, m := post("/api/cmd", `{"line":"GET zz","target":"2q"}`)
+	check("cmd to one policy", code == 200 && len(m) == 1 && strings.HasPrefix(fmt.Sprint(m["2q"]), "MISS"), code, m)
+	code, _ = post("/api/cmd", `{"line":"QUIT"}`)
+	check("cmd refuses QUIT", code == 400, code)
+	code, _ = post("/api/config", `{"capacity":0}`)
+	check("config rejects capacity 0", code == 400, code)
+	code, st = post("/api/config", `{"capacity":8,"pattern":"scan"}`)
+	check("config applies and rebuilds", code == 200 && st["capacity"] == float64(8) && st["sent"] == float64(0), code, st)
+	code, st = post("/api/reset", ``)
+	check("reset", code == 200 && st["sent"] == float64(0), code)
+	resp, err := http.Get(srv.URL + "/api/state")
+	check("GET state", err == nil && resp.StatusCode == 200)
+	resp, _ = http.Get(srv.URL + "/api/step")
+	check("wrong method -> 405", resp != nil && resp.StatusCode == 405)
+
+	close(b.done)
+	if fails > 0 {
+		fmt.Printf("\n%d FAILED\n", fails)
+		return 1
+	}
+	fmt.Println("\nPASS")
+	return 0
+}
+
+// ----------------------------------------------------------------------
+// main: choose what to run
+// ----------------------------------------------------------------------
+
+func usage() int {
+	fmt.Fprintln(os.Stderr, `usage: onefile bench | selftest
+       onefile daemon POLICY SOCKET [CAPACITY]     (POLICY: lru lfu lrfu 2q arc)
+       onefile ctl SOCKET get KEY | set KEY VALUE | del KEY | stats | dump
+       onefile load SOCKET PATTERN [N]
+       onefile web [ADDR] [-page FILE]`)
+	return 2
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 0 {
+		os.Exit(usage())
+	}
+	switch args[0] {
+	case "bench":
+		bench()
+	case "selftest":
+		os.Exit(selftest())
+	case "daemon":
+		if len(args) < 3 {
+			os.Exit(usage())
+		}
+		capacity := 16
+		if len(args) > 3 {
+			capacity, _ = strconv.Atoi(args[3])
+		}
+		c, err := newCache(capacity, args[1])
+		if err == nil {
+			err = serve(args[2], c)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "cached:", err)
+			os.Exit(1)
+		}
+	case "ctl":
+		if len(args) < 3 {
+			os.Exit(usage())
+		}
+		os.Exit(ctl(args[1], args[2:]))
+	case "load":
+		if len(args) < 3 || !contains(patterns, args[2]) {
+			os.Exit(usage())
+		}
+		n := 1000
+		if len(args) > 3 {
+			n, _ = strconv.Atoi(args[3])
+		}
+		os.Exit(load(args[1], args[2], n))
+	case "web":
+		addr, page := "127.0.0.1:8081", ""
+		for i := 1; i < len(args); i++ {
+			if args[i] == "-page" && i+1 < len(args) {
+				page = args[i+1]
+				i++
+			} else {
+				addr = args[i]
+			}
+		}
+		b := newBridge(findPage(page))
+		go b.loop()
+		fmt.Printf("lab: http://%s/\n", addr)
+		if err := http.ListenAndServe(addr, b.handler()); err != nil {
+			fmt.Fprintln(os.Stderr, "web:", err)
+			os.Exit(1)
+		}
+	default:
+		os.Exit(usage())
+	}
+}
