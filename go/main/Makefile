@@ -1,7 +1,7 @@
 # Go build. Run from go/main (or: make -C go/main ...).
 BINS = cached cachectl loadgen weblab
 
-.PHONY: build test integ webtest web clean
+.PHONY: build test integ webtest enginetest web clean
 
 build:
 	@mkdir -p bin
@@ -16,6 +16,10 @@ test:
 integ: build
 	$(MAKE) -C ../../c/main bin/cachectl
 	cd ../../c/main && CACHED=../../go/main/bin/cached sh tests/integration.sh
+
+# Golden hit counts of the in-browser demo engine vs the Go caches (needs node).
+enginetest:
+	node tests/engine_policies.js
 
 # Black-box test of the HTTP API (needs node + curl; run `make web` in another terminal first).
 webtest:

@@ -15,7 +15,7 @@ check() { if [ "$2" -eq 0 ]; then ok "$1"; else fail "$1"; fi; }
 get()  { CODE=$(curl -s -o "$TMP/out" -w '%{http_code}' "$BASE$1"); }
 post() { CODE=$(curl -s -o "$TMP/out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$2" "$BASE$1"); }
 # jget EXPR : evaluate a JS expression on the JSON in $TMP/out as variable j
-jget() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const v=eval(process.argv[2]);console.log(typeof v==="object"?JSON.stringify(v):v)' "$TMP/out" "$1" 2>/dev/null; }
+jget() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const sd=j.sides||[j.lru,j.lfu].filter(Boolean);const v=eval(process.argv[2]);console.log(typeof v==="object"?JSON.stringify(v):v)' "$TMP/out" "$1" 2>/dev/null; }
 has()  { grep -q "$1" "$TMP/out"; }
 
 echo "weblab API test against $BASE"
@@ -32,11 +32,11 @@ sleep 1
 
 # state shape
 get /api/state
-SHAPE=$(jget '["impl","running","pattern","keys","rate","capacity","seq","sent","lru","lfu"].every(k=>k in j) && ["lru","lfu"].every(s=>["hits","misses","evictions","size","capacity","policy","saved_ms","dump","last"].every(k=>k in j[s]) && Array.isArray(j[s].dump))')
+SHAPE=$(jget '["impl","running","pattern","keys","rate","capacity","seq","sent"].every(k=>k in j) && sd.length>=2 && sd.every(s=>["hits","misses","evictions","size","capacity","policy","saved_ms","dump","last"].every(k=>k in s) && Array.isArray(s.dump))')
 [ "$CODE" = 200 ] && [ "$SHAPE" = true ]
 check "state has all fields" $?
-[ "$(jget 'j.lru.policy+"/"+j.lfu.policy')" = "lru/lfu" ]
-check "policies lru/lfu" $?
+[ "$(jget 'sd[0].policy+"/"+sd[1].policy')" = "lru/lfu" ]
+check "policies start with lru/lfu ($(jget 'sd.length') sides)" $?
 
 # step increases sent by exactly 1
 S0=$(jget 'j.sent')
@@ -48,14 +48,14 @@ check "step: sent $S0 -> $S1" $?
 # cmd SET then GET on lru
 KEY=t$$
 post /api/cmd "{\"line\":\"SET $KEY 1\",\"target\":\"lru\"}"
-[ "$CODE" = 200 ] && [ "$(jget 'j.lru')" = OK ] && [ "$(jget '"lfu" in j')" = false ]
+[ "$CODE" = 200 ] && [ "$(jget 'j.lru')" = OK ] && [ "$(jget '"lfu" in j')" = false ] && [ "$(jget 'Object.keys(j).length')" = 1 ]
 check "cmd SET -> OK (lru only)" $?
 post /api/cmd "{\"line\":\"GET $KEY\",\"target\":\"lru\"}"
 [ "$(jget 'j.lru')" = "HIT 1" ]
 check "cmd GET -> HIT 1" $?
 post /api/cmd '{"line":"GET zz1","target":"both"}'
-[ "$(jget '"lru" in j && "lfu" in j')" = true ]
-check "cmd target both has both replies" $?
+[ "$(jget '"lru" in j && "lfu" in j && Object.keys(j).length>=2')" = true ]
+check "cmd target both replies from every policy ($(jget 'Object.keys(j).join(",")'))" $?
 post /api/cmd '{"line":"","target":"both"}'
 [ "$CODE" = 400 ]
 check "cmd empty line -> 400" $?
@@ -82,7 +82,7 @@ check "config capacity -> 200 or 409 ($CODE)" $?
 # reset zeroes counters
 post /api/step ''
 post /api/reset ''
-[ "$CODE" = 200 ] && [ "$(jget 'j.lru.hits+j.lru.misses+j.lfu.hits+j.lfu.misses+j.sent')" = 0 ]
+[ "$CODE" = 200 ] && [ "$(jget 'sd.reduce((a,x)=>a+x.hits+x.misses,0)+j.sent')" = 0 ]
 check "reset zeroes hits/misses/sent" $?
 
 # unknown route

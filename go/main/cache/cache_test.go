@@ -140,3 +140,108 @@ func TestFetch(t *testing.T) {
 		t.Error("backend")
 	}
 }
+
+// ---- the bonus algorithms, each alone ----
+
+// Every policy must keep the same promises, whatever it evicts.
+func TestAllPoliciesInvariants(t *testing.T) {
+	for _, name := range Policies {
+		t.Run(name, func(t *testing.T) {
+			c := mustNew(t, 5, name)
+			x := uint32(12345)
+			for i := 0; i < 5000; i++ {
+				x = x*1664525 + 1013904223 // tiny deterministic random numbers
+				key := "k" + string(rune('a'+(x>>16)%12))
+				switch (x >> 8) % 7 {
+				case 0:
+					c.Delete(key)
+				case 1, 2:
+					c.Set(key, key+"!")
+				default:
+					if v, ok := c.Get(key); ok && v != key+"!" {
+						t.Fatalf("Get(%s) = %q", key, v)
+					} else if !ok {
+						c.Set(key, key+"!")
+					}
+				}
+				d := c.Dump()
+				if c.Size() > 5 || len(d) != c.Size() {
+					t.Fatalf("step %d: size %d, dump %v", i, c.Size(), d)
+				}
+				seen := map[string]bool{}
+				for _, e := range d {
+					if seen[e.Key] {
+						t.Fatalf("step %d: duplicate %s in %v", i, e.Key, d)
+					}
+					seen[e.Key] = true
+					if _, ok := c.values[e.Key]; !ok {
+						t.Fatalf("step %d: dump has %s but the cache does not", i, e.Key)
+					}
+				}
+			}
+		})
+	}
+}
+
+// LRFU: A is used 3 times, B and C once. D arrives: B is the weakest (once, and oldest).
+func TestLRFUMixesRecencyAndFrequency(t *testing.T) {
+	c := mustNew(t, 3, "lrfu")
+	c.Set("A", "1")
+	c.Get("A")
+	c.Get("A")
+	c.Set("B", "1")
+	c.Set("C", "1")
+	c.Set("D", "1")
+	if _, ok := c.Get("B"); ok {
+		t.Error("B should be the victim")
+	}
+	for _, k := range []string{"A", "C", "D"} {
+		if _, ok := c.values[k]; !ok {
+			t.Errorf("%s should stay", k)
+		}
+	}
+}
+
+// 2Q: a key that came back from the ghost list lives in main and survives a scan.
+func TestTwoQSurvivesScan(t *testing.T) {
+	c := mustNew(t, 4, "2q")
+	for _, k := range strings.Fields("h a b c d") { // d pushes h out of `in` into the ghost list
+		c.Set(k, "v")
+	}
+	c.Set("h", "v")           // ghost hit: goes to main
+	for i := 0; i < 20; i++ { // a long scan of keys that never come back
+		c.Set("scan"+string(rune('a'+i)), "v")
+	}
+	if _, ok := c.Get("h"); !ok {
+		t.Error("h was flushed by the scan")
+	}
+}
+
+// ARC: a hit in the b1 ghost list makes room for recency (target grows).
+func TestARCAdapts(t *testing.T) {
+	c := mustNew(t, 2, "arc")
+	c.Set("a", "v")
+	c.Get("a")      // a: seen twice -> t2
+	c.Set("b", "v") // t1
+	c.Set("c", "v") // evicts b into ghost b1
+	a := c.pol.(*arc)
+	if _, ok := a.where["b"]; !ok || a.where["b"].list != a.b1 || a.target != 0 {
+		t.Fatalf("b should be a ghost in b1, target 0 (target %d)", a.target)
+	}
+	var evicted []string
+	c.SetListener(func(ev EventType, key string) {
+		if ev == EvEvict {
+			evicted = append(evicted, key)
+		}
+	})
+	c.Set("b", "v") // ghost hit
+	if a.target != 1 {
+		t.Errorf("target = %d, want 1", a.target)
+	}
+	if len(evicted) != 1 || evicted[0] != "a" {
+		t.Errorf("evicted %v, want [a]", evicted)
+	}
+	if d := c.Dump(); len(d) != 2 || d[0].Key != "c" && d[1].Key != "c" {
+		t.Errorf("dump %v", d)
+	}
+}

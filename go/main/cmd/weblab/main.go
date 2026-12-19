@@ -1,6 +1,6 @@
 // weblab - web bridge between a browser GUI and the LRU/LFU cache daemons.
 //
-//	weblab [--addr HOST:PORT] [--lru-socket P --lfu-socket P | --spawn]
+//	weblab [--addr HOST:PORT] [--socket POLICY=PATH ... (all five) | --spawn]
 //	       [--capacity N] [--keys N] [--rate R] [--pattern NAME] [--seed N]
 package main
 
@@ -11,17 +11,20 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
+	"lrulfu/cache"
 	"lrulfu/web"
 	"lrulfu/weblab"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8081", "listen address")
-	lru := flag.String("lru-socket", "", "socket of a running LRU daemon")
-	lfu := flag.String("lfu-socket", "", "socket of a running LFU daemon")
+	var socketFlags sockets
+	flag.Var(&socketFlags, "socket", "POLICY=PATH of a running daemon (repeat for lru, lfu, lrfu, 2q, arc)")
 	spawn := flag.Bool("spawn", false, "start in-process daemons (default when no socket flags)")
 	capacity := flag.Int("capacity", 16, "cache capacity (spawn mode)")
 	keys := flag.Int("keys", 60, "number of distinct keys")
@@ -30,15 +33,15 @@ func main() {
 	seed := flag.Uint64("seed", 42, "workload seed")
 	flag.Parse()
 
-	if (*lru == "") != (*lfu == "") {
-		fatal("give both --lru-socket and --lfu-socket, or neither")
+	if len(socketFlags) != 0 && len(socketFlags) != len(cache.Policies) {
+		fatal("give a --socket for every policy (" + strings.Join(cache.Policies, ", ") + "), or none")
 	}
-	if *spawn && *lru != "" {
-		fatal("--spawn cannot be combined with socket flags")
+	if *spawn && len(socketFlags) != 0 {
+		fatal("--spawn cannot be combined with --socket")
 	}
 
 	b, err := weblab.New(weblab.Options{
-		LRUSocket: *lru, LFUSocket: *lfu, Capacity: *capacity,
+		Sockets: socketFlags, Capacity: *capacity,
 		Keys: *keys, Rate: *rate, Pattern: *pattern, Seed: *seed, Index: web.Index,
 	})
 	if err != nil {
@@ -62,6 +65,23 @@ func main() {
 	sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	srv.Shutdown(sctx)
+}
+
+// sockets collects repeated --socket POLICY=PATH flags.
+type sockets map[string]string
+
+func (s *sockets) String() string { return fmt.Sprint(map[string]string(*s)) }
+
+func (s *sockets) Set(v string) error {
+	name, path, ok := strings.Cut(v, "=")
+	if !ok || path == "" || !slices.Contains(cache.Policies, name) {
+		return fmt.Errorf("want POLICY=PATH with POLICY one of %s", strings.Join(cache.Policies, ", "))
+	}
+	if *s == nil {
+		*s = sockets{}
+	}
+	(*s)[name] = path
+	return nil
 }
 
 func fatal(msg string) {

@@ -1,6 +1,6 @@
 // cached - the caching daemon.
 //
-//	cached [--policy lru|lfu] [--capacity N] [--socket PATH] [--daemon --log FILE]
+//	cached [--policy lru|lfu|lrfu|2q|arc] [--capacity N] [--socket PATH] [--daemon --log FILE]
 //
 // Startup order matters: everything that can fail (capacity, policy, socket
 // in use) is checked BEFORE we detach, so the error reaches the terminal and
@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"lrulfu/cache"
@@ -18,7 +19,7 @@ import (
 )
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: cached [--policy lru|lfu] [--capacity N] [--socket PATH]\n"+
+	fmt.Fprintln(os.Stderr, "usage: cached [--policy lru|lfu|lrfu|2q|arc] [--capacity N] [--socket PATH]\n"+
 		"              [--daemon --log FILE]")
 }
 
@@ -75,7 +76,7 @@ func main() {
 	}
 	c, err := cache.New(capacity, policy)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "cannot create cache (policy must be lru or lfu)")
+		fmt.Fprintln(os.Stderr, "cannot create cache (policy must be one of: "+strings.Join(cache.Policies, ", ")+")")
 		os.Exit(1)
 	}
 

@@ -14,6 +14,11 @@ rust/main/  Rust version (plain rustc, std only), tests, study file
 rust/gui/   lab.html (same page)
 ```
 
+**Go bonus:** the Go version also has LRFU, 2Q and ARC (5 policies total), all in one file,
+`go/main/cache/cache.go`. The lab page lets you show/hide policies, run scenarios and bursts,
+and replay your own key sequence. `make -C go/main enginetest` checks the in-browser demo
+against the Go hit counts. Who-does-what for 9 people: `docs/TEAM.md`.
+
 Each `main/` has a `study/lru_lfu.*` file: LRU + LFU in ONE file, the best place to start reading.
 
 ## How to run

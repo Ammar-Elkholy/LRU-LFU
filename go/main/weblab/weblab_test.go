@@ -60,7 +60,7 @@ func TestStepAndCmd(t *testing.T) {
 	if code := post(t, ts, "/api/step", "", &st); code != 200 || st.Sent != sent+1 {
 		t.Fatalf("step: code %d sent %d (was %d)", code, st.Sent, sent)
 	}
-	if st.LRU.Misses+st.LRU.Hits != st.Sent || st.LFU.Policy != "lfu" || st.LRU.Capacity != 4 {
+	if len(st.Sides) != 5 || st.Sides[0].Misses+st.Sides[0].Hits != st.Sent || st.Sides[1].Policy != "lfu" || st.Sides[4].Name != "arc" || st.Sides[0].Capacity != 4 {
 		t.Fatalf("bad state %+v", st)
 	}
 
@@ -92,5 +92,25 @@ func TestRoutes(t *testing.T) {
 	}
 	if code := post(t, ts, "/api/cmd", strings.Repeat("x", 5000), nil); code != 413 {
 		t.Fatalf("big body: %d", code)
+	}
+}
+
+func TestStepBurst(t *testing.T) {
+	_, ts := newTestServer(t)
+	var st State
+	post(t, ts, "/api/config", `{"running":false}`, &st)
+	post(t, ts, "/api/reset", "", &st)
+	if code := post(t, ts, "/api/step", `{"n":250}`, &st); code != 200 || st.Sent != 250 {
+		t.Fatalf("burst: code %d sent %d", code, st.Sent)
+	}
+	for _, s := range st.Sides {
+		if s.Hits+s.Misses != 250 {
+			t.Errorf("%s saw %d requests, want 250", s.Name, s.Hits+s.Misses)
+		}
+	}
+	for _, bad := range []string{`{"n":-1}`, `{"n":5001}`, `{"n":"x"}`, `nope`} {
+		if code := post(t, ts, "/api/step", bad, nil); code != 400 {
+			t.Errorf("%s: code %d, want 400", bad, code)
+		}
 	}
 }

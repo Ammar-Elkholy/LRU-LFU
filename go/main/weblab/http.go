@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+
+	"lrulfu/cache"
 )
 
 const maxBody = 4096
@@ -19,9 +22,7 @@ func (b *Bridge) Handler() http.Handler {
 		writeJSON(w, 200, b.State())
 	}))
 	mux.HandleFunc("/api/config", method("POST", b.handleConfig))
-	mux.HandleFunc("/api/step", method("POST", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, b.Step())
-	}))
+	mux.HandleFunc("/api/step", method("POST", b.handleStep))
 	mux.HandleFunc("/api/cmd", method("POST", b.handleCmd))
 	mux.HandleFunc("/api/reset", method("POST", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, b.Reset())
@@ -131,12 +132,36 @@ func (b *Bridge) handleCmd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch req.Target {
-	case "":
-		req.Target = "both"
-	case "both", "lru", "lfu":
+	case "", "all":
+		req.Target = "both" // every policy
 	default:
-		writeErr(w, 400, "target must be both, lru or lfu")
-		return
+		if !slices.Contains(cache.Policies, req.Target) && req.Target != "both" {
+			writeErr(w, 400, "target must be both or one of "+strings.Join(cache.Policies, ", "))
+			return
+		}
 	}
 	writeJSON(w, 200, b.Cmd(line, req.Target))
+}
+
+// maxBurst caps one /api/step so a click cannot freeze the daemons.
+const maxBurst = 5000
+
+// handleStep runs n workload requests at once (body {"n":N}, default 1).
+func (b *Bridge) handleStep(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		N int `json:"n"`
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	if len(strings.TrimSpace(string(body))) > 0 && json.Unmarshal(body, &req) != nil {
+		writeErr(w, 400, "bad json")
+		return
+	}
+	if req.N == 0 {
+		req.N = 1
+	}
+	if req.N < 1 || req.N > maxBurst {
+		writeErr(w, 400, "n must be 1..5000")
+		return
+	}
+	writeJSON(w, 200, b.Step(req.N))
 }

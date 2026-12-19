@@ -1,5 +1,6 @@
-// Package weblab is the web bridge: a protocol client that drives two cache
-// daemons (LRU and LFU) with one workload and exposes them over HTTP + SSE.
+// Package weblab is the web bridge: a protocol client that drives one cache
+// daemon per policy (LRU, LFU, LRFU, 2Q, ARC) with one workload and exposes
+// them over HTTP + SSE.
 //
 // All shared state lives in Bridge and is guarded by Bridge.mu.
 package weblab
@@ -29,13 +30,13 @@ const (
 
 // Options says how to build a Bridge.
 type Options struct {
-	LRUSocket, LFUSocket string // both empty = spawn in-process daemons
-	Capacity             int    // used in spawn mode
-	Keys                 int
-	Rate                 float64
-	Pattern              string
-	Seed                 uint64
-	Index                []byte // served at GET /
+	Sockets  map[string]string // policy name -> socket of a running daemon; empty = spawn in-process daemons
+	Capacity int               // used in spawn mode
+	Keys     int
+	Rate     float64
+	Pattern  string
+	Seed     uint64
+	Index    []byte // served at GET /
 }
 
 // ---- JSON shapes (the HTTP contract) --------------------------------------
@@ -51,6 +52,7 @@ type LastEvent struct {
 }
 
 type Side struct {
+	Name      string     `json:"name"`
 	Hits      int64      `json:"hits"`
 	Misses    int64      `json:"misses"`
 	Evictions int64      `json:"evictions"`
@@ -71,8 +73,7 @@ type State struct {
 	Capacity int     `json:"capacity"`
 	Seq      int64   `json:"seq"`
 	Sent     int64   `json:"sent"`
-	LRU      Side    `json:"lru"`
-	LFU      Side    `json:"lfu"`
+	Sides    []Side  `json:"sides"` // one per policy, in cache.Policies order
 }
 
 // ---- one daemon ------------------------------------------------------------
@@ -175,12 +176,12 @@ func (s *side) parseStats(r string) {
 
 // Bridge owns both daemon connections, the workload and the SSE listeners.
 type Bridge struct {
-	mu       sync.Mutex
-	opts     Options
-	spawn    bool
-	tmpdir   string
-	gen      int // spawn generation, makes socket names unique
-	lru, lfu *side
+	mu     sync.Mutex
+	opts   Options
+	spawn  bool
+	tmpdir string
+	gen    int // spawn generation, makes socket names unique
+	sides  []*side
 
 	running  bool
 	pattern  string
@@ -207,7 +208,7 @@ func New(o Options) (*Bridge, error) {
 		o.Capacity = 16
 	}
 	b := &Bridge{
-		opts: o, spawn: o.LRUSocket == "" && o.LFUSocket == "",
+		opts: o, spawn: len(o.Sockets) == 0,
 		pattern: o.Pattern, keys: o.Keys, rate: o.Rate, capacity: o.Capacity,
 		running: true,
 		subs:    map[chan string]struct{}{},
@@ -240,34 +241,36 @@ func (b *Bridge) newWorkload() {
 	b.wl = workload.New(p, b.keys, b.opts.Seed, shiftEvery)
 }
 
-// connect (re)creates both sides. Caller holds mu, or New is still running.
+// connect (re)creates every side. Caller holds mu, or New is still running.
 func (b *Bridge) connect() error {
 	b.gen++
-	lp, fp := b.opts.LRUSocket, b.opts.LFUSocket
-	var lsrv, fsrv *server.Server
-	if b.spawn {
-		var err error
-		lp = filepath.Join(b.tmpdir, fmt.Sprintf("lru%d.sock", b.gen))
-		fp = filepath.Join(b.tmpdir, fmt.Sprintf("lfu%d.sock", b.gen))
-		if lsrv, err = startDaemon(lp, "lru", b.capacity); err != nil {
-			return err
+	var made []*side
+	fail := func(err error) error {
+		for _, s := range made {
+			s.stop()
 		}
-		if fsrv, err = startDaemon(fp, "lfu", b.capacity); err != nil {
-			lsrv.Stop()
-			return err
+		return err
+	}
+	for _, name := range cache.Policies {
+		s := &side{name: name, path: b.opts.Sockets[name]}
+		if b.spawn {
+			s.path = filepath.Join(b.tmpdir, fmt.Sprintf("%s%d.sock", name, b.gen))
+			srv, err := startDaemon(s.path, name, b.capacity)
+			if err != nil {
+				return fail(err)
+			}
+			s.srv = srv
+		}
+		made = append(made, s)
+		s.snap.Name, s.snap.Dump = name, []Entry{}
+		if _, err := s.call("STATS"); err != nil {
+			return fail(fmt.Errorf("cannot reach %s daemon at %s: %v", s.name, s.path, err))
 		}
 	}
-	l, f := &side{name: "lru", path: lp, srv: lsrv}, &side{name: "lfu", path: fp, srv: fsrv}
-	for _, s := range []*side{l, f} {
-		s.snap.Dump = []Entry{}
-		if _, err := s.call("STATS"); err != nil {
-			l.stop()
-			f.stop()
-			return fmt.Errorf("cannot reach %s daemon at %s: %v", s.name, s.path, err)
-		}
+	for _, s := range made {
 		go b.listen(s)
 	}
-	b.lru, b.lfu = l, f
+	b.sides = made
 	return nil
 }
 
@@ -378,8 +381,9 @@ func (b *Bridge) interval() time.Duration {
 // stepLocked sends the next workload GET to both sides.
 func (b *Bridge) stepLocked() {
 	line := fmt.Sprintf("GET key%d", b.wl.Next())
-	b.lru.call(line)
-	b.lfu.call(line)
+	for _, s := range b.sides {
+		s.call(line)
+	}
 	b.sent++
 	b.lastStep = time.Now()
 }
@@ -448,24 +452,29 @@ func (b *Bridge) State() State {
 }
 
 func (b *Bridge) stateLocked() State {
-	b.lru.refresh()
-	b.lfu.refresh()
+	sides := make([]Side, len(b.sides))
+	for i, s := range b.sides {
+		s.refresh()
+		sides[i] = s.snap
+	}
 	st := State{
 		Impl: "go", Running: b.running, Pattern: b.pattern, Keys: b.keys,
 		Rate: b.rate, Capacity: b.capacity, Seq: b.seq, Sent: b.sent,
-		LRU: b.lru.snap, LFU: b.lfu.snap,
+		Sides: sides,
 	}
-	if !b.spawn && b.lru.snap.Capacity > 0 {
-		st.Capacity = b.lru.snap.Capacity // daemons decide
+	if !b.spawn && sides[0].Capacity > 0 {
+		st.Capacity = sides[0].Capacity // daemons decide
 	}
 	return st
 }
 
-// Step sends one workload request now.
-func (b *Bridge) Step() State {
+// Step sends n workload requests now (n >= 1).
+func (b *Bridge) Step(n int) State {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.stepLocked()
+	for range n {
+		b.stepLocked()
+	}
 	return b.stateLocked()
 }
 
@@ -474,7 +483,7 @@ func (b *Bridge) Cmd(line, target string) map[string]string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := map[string]string{}
-	for _, s := range []*side{b.lru, b.lfu} {
+	for _, s := range b.sides {
 		if target == "both" || target == s.name {
 			r, err := s.call(line)
 			if err != nil {
@@ -496,16 +505,16 @@ func (b *Bridge) Reset() State {
 
 func (b *Bridge) resetLocked() {
 	if b.spawn {
-		old := []*side{b.lru, b.lfu}
+		old := b.sides
 		for _, s := range old {
 			s.stop()
 		}
 		if err := b.connect(); err != nil {
-			b.lru, b.lfu = old[0], old[1] // keep serving errors rather than nil sides
+			b.sides = old // keep serving errors rather than nil sides
 		}
 	} else {
 		// External daemons: delete every key, then remember the counters.
-		for _, s := range []*side{b.lru, b.lfu} {
+		for _, s := range b.sides {
 			if r, err := s.call("DUMP"); err == nil {
 				for _, f := range strings.Fields(r) {
 					if i := strings.LastIndexByte(f, ':'); i > 0 {
@@ -518,7 +527,9 @@ func (b *Bridge) resetLocked() {
 			s.snap.Hits, s.snap.Misses, s.snap.Evictions, s.snap.SavedMs = 0, 0, 0, 0
 		}
 	}
-	b.lru.snap.Last, b.lfu.snap.Last = nil, nil
+	for _, s := range b.sides {
+		s.snap.Last = nil
+	}
 	b.sent = 0
 	b.newWorkload()
 	b.lastStep = time.Now()
@@ -532,10 +543,8 @@ func (b *Bridge) Close() {
 	default:
 		close(b.done)
 	}
-	for _, s := range []*side{b.lru, b.lfu} {
-		if s != nil {
-			s.stop()
-		}
+	for _, s := range b.sides {
+		s.stop()
 	}
 	b.mu.Unlock()
 	b.wg.Wait()
@@ -626,8 +635,8 @@ func (b *Bridge) Configure(p *Patch) (State, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if p.Capacity != nil && *p.Capacity != b.capacity && !b.spawn {
-		b.lru.refresh()
-		if *p.Capacity != b.lru.snap.Capacity {
+		b.sides[0].refresh()
+		if *p.Capacity != b.sides[0].snap.Capacity {
 			return State{}, &ConfigError{409, "capacity is fixed by the daemons"}
 		}
 	}

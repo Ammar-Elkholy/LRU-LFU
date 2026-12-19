@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>LRU vs LFU lab</title>
+<title>Cache policy lab: LRU, LFU, LRFU, 2Q, ARC</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
 :root {
   --bg: #f4f1ea; --panel: #fffdf8; --ink: #1b2126; --muted: #5a646b; --line: #d8d3c6; --code-bg: #ece8dc;
-  --lru: #1f6f8b; --lfu: #b4570d; --hit: #1c7a3e; --evict: #b3261e;
+  --lru: #1f6f8b; --lfu: #b4570d; --p-lru: #1f6f8b; --p-lfu: #b4570d; --p-lrfu: #7a3fa0; --p-2q: #1c7a3e; --p-arc: #b3265e; --hit: #1c7a3e; --evict: #b3261e;
   --lru-tint: #e0eef3; --lfu-tint: #f9e8d7; --hit-tint: #e1f2e6; --evict-tint: #f8e3e1;
   --font-ar: "IBM Plex Sans Arabic", system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
   --font-en: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -21,13 +21,13 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #12171b; --panel: #1a2126; --ink: #e6eaec; --muted: #9aa6ae; --line: #313c43; --code-bg: #20282e;
-    --lru: #5ec0de; --lfu: #f0a05a; --hit: #5fd08a; --evict: #ff8a80;
+    --lru: #5ec0de; --lfu: #f0a05a; --p-lru: #5ec0de; --p-lfu: #f0a05a; --p-lrfu: #c39bea; --p-2q: #5fd08a; --p-arc: #ff8fb8; --hit: #5fd08a; --evict: #ff8a80;
     --lru-tint: #17303a; --lfu-tint: #3a2616; --hit-tint: #173424; --evict-tint: #3d1d1b;
   }
 }
 :root[data-theme="dark"] {
   --bg: #12171b; --panel: #1a2126; --ink: #e6eaec; --muted: #9aa6ae; --line: #313c43; --code-bg: #20282e;
-  --lru: #5ec0de; --lfu: #f0a05a; --hit: #5fd08a; --evict: #ff8a80;
+  --lru: #5ec0de; --lfu: #f0a05a; --p-lru: #5ec0de; --p-lfu: #f0a05a; --p-lrfu: #c39bea; --p-2q: #5fd08a; --p-arc: #ff8fb8; --hit: #5fd08a; --evict: #ff8a80;
   --lru-tint: #17303a; --lfu-tint: #3a2616; --hit-tint: #173424; --evict-tint: #3d1d1b;
 }
 * { box-sizing: border-box; }
@@ -68,11 +68,11 @@ h2 { margin: 0 0 8px; font-size: 1rem; }
 .mode { font: .78rem var(--font-mono); color: var(--muted); margin: 0 0 8px; overflow-wrap: anywhere; }
 
 /* hit rate comparison */
-.vs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.vs { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
 .score { border: 2px solid var(--line); border-radius: 12px; padding: 8px 10px; position: relative; min-width: 0; }
-.score.lru { border-color: var(--lru); } .score.lfu { border-color: var(--lfu); }
+.score { border-color: var(--pc, var(--line)); }
 .score .nm { font: 600 .85rem var(--font-mono); }
-.lru .nm, .lru .num { color: var(--lru); } .lfu .nm, .lfu .num { color: var(--lfu); }
+.score .nm, .score .num { color: var(--pc); }
 .num { font: 700 clamp(2rem, 11vw, 3.4rem)/1.1 var(--font-mono); letter-spacing: -.02em; }
 .sub { font: .72rem var(--font-mono); color: var(--muted); }
 .score.win { background: var(--hit-tint); box-shadow: 0 0 0 3px var(--hit); }
@@ -80,21 +80,22 @@ h2 { margin: 0 0 8px; font-size: 1rem; }
 .score.win .crown { display: flex; }
 .legend { display: flex; gap: 14px; font: .75rem var(--font-mono); margin: 10px 0 4px; flex-wrap: wrap; }
 .legend i { display: inline-block; width: 22px; height: 0; border-top: 3px solid; vertical-align: middle; margin-inline-end: 4px; }
-.legend .l1 { color: var(--lru); } .legend .l2 { color: var(--lfu); } .legend .l2 i { border-top-style: dashed; }
+.legend span.lg { color: var(--pc); } .legend span.lg.d i { border-top-style: dashed; } .legend span.lg.dd i { border-top-style: dotted; }
 canvas { width: 100%; height: 150px; display: block; }
 
 /* panels */
 .panels { display: grid; gap: 12px; }
-.panel { border-top: 5px solid var(--lru); }
-.panel.lfu { border-top-color: var(--lfu); }
+.panel { border-top: 5px solid var(--pc, var(--lru)); }
+.panels { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
 .ph { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
 .ph b { font: 700 1.1rem var(--font-mono); }
-.panel.lru .ph b { color: var(--lru); } .panel.lfu .ph b { color: var(--lfu); }
+.panel .ph b { color: var(--pc); }
+.pdesc { font: .72rem var(--font-mono); color: var(--muted); margin: -4px 0 8px; }
 .ph span { font: .8rem var(--font-mono); color: var(--muted); }
 .chips { display: flex; flex-wrap: wrap; gap: 5px; direction: ltr; min-height: 34px; }
 .chip { font: .78rem var(--font-mono); padding: 3px 7px; min-height: 28px; display: inline-flex; align-items: center; gap: 4px;
   border: 1px solid var(--line); border-radius: 8px; background: var(--code-bg); }
-.chip small { font-size: .65rem; color: var(--lfu); font-weight: 600; }
+.chip small { font-size: .65rem; color: var(--pc, var(--lfu)); font-weight: 600; }
 .chip.empty { background: transparent; border-style: dashed; color: transparent; min-width: 36px; }
 .chip.victim { outline: 2px dashed var(--evict); outline-offset: 1px; font-weight: 600; }
 .vnote { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--evict); }
@@ -112,20 +113,35 @@ canvas { width: 100%; height: 150px; display: block; }
 .panel.pf-hit { --c: var(--hit); } .panel.pf-miss { --c: var(--lfu); } .panel.pf-insert, .panel.pf-update { --c: var(--lru); }
 .panel.pf-evict, .panel.pf-delete { --c: var(--evict); }
 
+/* lab controls */
+.lab { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.lab h3 { margin: 0 0 6px; font-size: .9rem; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.row button { flex: 1 1 auto; font: 600 .85rem var(--font-mono); }
+.tg[aria-pressed="true"] { background: var(--pc); border-color: var(--pc); color: #fff; }
+.tg[aria-pressed="false"] { opacity: .55; text-decoration: line-through; }
+.scn .lb { align-items: center; }
+.board { list-style: none; margin: 0; padding: 0; font: .8rem var(--font-mono); }
+.board li { display: grid; grid-template-columns: 1.6em 3.6em 1fr 4.5em; gap: 6px; align-items: center; padding: 3px 0; }
+.board .bar-bg { background: var(--code-bg); border-radius: 6px; height: 14px; overflow: hidden; }
+.board .bar-fg { height: 100%; background: var(--pc); transition: width .25s; }
+.board .nm { color: var(--pc); font-weight: 700; }
+[hidden] { display: none !important; }
+
 /* lower grid */
 .low { display: grid; gap: 12px; }
 .ticker { list-style: none; margin: 0; padding: 0; font: .78rem var(--font-mono); height: 190px; overflow: hidden; }
 .ticker li { display: flex; gap: 8px; padding: 2px 0; border-bottom: 1px dotted var(--line); white-space: nowrap; }
-.t-lru { color: var(--lru); width: 2.4em; } .t-lfu { color: var(--lfu); width: 2.4em; }
+.t-side { color: var(--pc); width: 3.2em; }
 .t-hit { color: var(--hit); } .t-evict, .t-delete { color: var(--evict); } .t-miss { color: var(--lfu); } .t-insert, .t-update { color: var(--lru); }
 .t-type { width: 4.5em; }
 .stats { font: .78rem/1.6 var(--font-mono); margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.stats .s1 { color: var(--lru); } .stats .s2 { color: var(--lfu); }
+.stats .sn { color: var(--pc); }
 .cmdrow { display: flex; gap: 8px; margin-bottom: 8px; }
 .cmdrow input { flex: 1; }
 .quick { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
 .quick button { font: 600 .9rem var(--font-mono); flex: 1; }
-.seg { display: flex; gap: 6px; }
+.seg { display: flex; gap: 6px; flex-wrap: wrap; }
 .seg button { flex: 1; padding: 4px 2px; }
 .replies { list-style: none; margin: 8px 0 0; padding: 0; font: .8rem var(--font-mono); overflow-wrap: anywhere; }
 .replies li { padding: 3px 0; border-bottom: 1px dotted var(--line); }
@@ -175,7 +191,7 @@ details.more[open] > summary { margin-bottom: 8px; }
 </head>
 <body>
 <header class="top">
-  <h1>LRU vs LFU</h1>
+  <h1>LRU · LFU · LRFU · 2Q · ARC</h1>
   <span id="impl" class="badge" title="implementation">Demo</span>
   <span id="dot" class="dot wait" role="img" aria-label="connecting" title="connecting"></span>
   <button id="theme" class="theme" type="button" aria-label="Toggle light or dark theme">&#9680;</button>
@@ -186,35 +202,49 @@ details.more[open] > summary { margin-bottom: 8px; }
     <section class="card" aria-labelledby="h-hit">
       <h2 id="h-hit" class="lb"><span class="ar" lang="ar">نسبة الإصابة</span><span class="en">Hit rate</span></h2>
       <p id="mode" class="mode">connecting...</p>
-      <div class="vs">
-        <div id="sc-lru" class="score lru" aria-live="polite">
-          <div class="nm">LRU</div><div id="n-lru" class="num">--</div><div id="s-lru" class="sub">0 / 0</div>
-          <div class="crown lb"><span class="ar" lang="ar">الأحسن</span><span class="en">leader</span></div>
-        </div>
-        <div id="sc-lfu" class="score lfu" aria-live="polite">
-          <div class="nm">LFU</div><div id="n-lfu" class="num">--</div><div id="s-lfu" class="sub">0 / 0</div>
-          <div class="crown lb"><span class="ar" lang="ar">الأحسن</span><span class="en">leader</span></div>
-        </div>
-      </div>
+      <div class="vs" id="vs"></div>
     </section>
     <section class="card" aria-label="Hit rate over time">
-      <div class="legend"><span class="l1"><i></i>LRU</span><span class="l2"><i></i>LFU</span><span id="sent" style="margin-inline-start:auto">0 req</span></div>
-      <canvas id="chart" role="img" aria-label="Line chart of hit rate over time for LRU and LFU"></canvas>
+      <div class="legend"><span id="legend" style="display:contents"></span><span id="sent" style="margin-inline-start:auto">0 req</span></div>
+      <canvas id="chart" role="img" aria-label="Line chart of hit rate over time for every policy"></canvas>
     </section>
   </div>
 
-  <div class="panels">
-    <section class="card panel lru" id="p-lru" aria-label="LRU cache">
-      <div class="ph"><b>LRU</b><span id="z-lru">0/0</span></div>
-      <div id="c-lru" class="chips"></div>
-      <div class="vnote"><span class="lb"><span class="ar" lang="ar">الضحية الجاية</span><span class="en">next victim</span></span></div>
-    </section>
-    <section class="card panel lfu" id="p-lfu" aria-label="LFU cache">
-      <div class="ph"><b>LFU</b><span id="z-lfu">0/0</span></div>
-      <div id="c-lfu" class="chips"></div>
-      <div class="vnote"><span class="lb"><span class="ar" lang="ar">الضحية الجاية</span><span class="en">next victim</span></span></div>
-    </section>
-  </div>
+  <section class="card" aria-label="Lab controls">
+    <h2 class="lb"><span class="ar" lang="ar">المعمل</span><span class="en">Lab: pick policies, run tests</span></h2>
+    <div class="lab">
+      <div>
+        <h3 class="lb"><span class="ar" lang="ar">السياسات المعروضة</span><span class="en">Show / hide policies</span></h3>
+        <div id="pol-toggle" class="row"></div>
+        <h3 class="lb"><span class="ar" lang="ar">ترتيب الأداء</span><span class="en">Leaderboard (hit rate)</span></h3>
+        <ol id="board" class="board"></ol>
+      </div>
+      <div>
+        <h3 class="lb"><span class="ar" lang="ar">سيناريوهات جاهزة (١٠٠٠ طلب)</span><span class="en">Scenarios: reset, then run 1000 requests</span></h3>
+        <div class="row scn" id="scenarios">
+          <button type="button" data-pattern="zipf"><span class="lb"><span class="ar" lang="ar">مفاتيح ساخنة</span><span class="en">hot keys</span></span></button>
+          <button type="button" data-pattern="scan"><span class="lb"><span class="ar" lang="ar">مسح كامل</span><span class="en">scan flood</span></span></button>
+          <button type="button" data-pattern="shift"><span class="lb"><span class="ar" lang="ar">الساخن بيتحرك</span><span class="en">hot set moves</span></span></button>
+          <button type="button" data-pattern="uniform"><span class="lb"><span class="ar" lang="ar">عشوائي</span><span class="en">random</span></span></button>
+        </div>
+        <h3 class="lb"><span class="ar" lang="ar">دفعة طلبات</span><span class="en">Burst: run N workload requests now</span></h3>
+        <div class="row" id="burst">
+          <button type="button" data-n="10">+10</button><button type="button" data-n="100">+100</button>
+          <button type="button" data-n="1000">+1000</button><button type="button" data-n="5000">+5000</button>
+        </div>
+      </div>
+      <div>
+        <h3 class="lb"><span class="ar" lang="ar">تسلسل مفاتيح من عندك</span><span class="en">Your own key sequence (sent as GETs to the target below)</span></h3>
+        <form id="seqform" class="cmdrow" autocomplete="off">
+          <input id="seq" type="text" spellcheck="false" maxlength="600" placeholder="a b c a b d a b e" aria-label="Key sequence">
+          <button class="primary" type="submit"><span class="lb"><span class="ar" lang="ar">شغّل</span><span class="en">Replay</span></span></button>
+        </form>
+        <p class="mode" id="seqmsg">Try: a b c d e f a b c d e f ... with a small capacity.</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="panels" id="panels"></div>
 
   <div class="low">
     <section class="card">
@@ -237,9 +267,7 @@ details.more[open] > summary { margin-bottom: 8px; }
         <button class="primary" type="submit"><span class="lb"><span class="ar" lang="ar">ابعت</span><span class="en">Send</span></span></button>
       </form>
       <div id="target" class="seg" role="radiogroup" aria-label="Target cache">
-        <button type="button" role="radio" aria-checked="true" data-v="both"><span class="lb"><span class="ar" lang="ar">الاتنين</span><span class="en">both</span></span></button>
-        <button type="button" role="radio" aria-checked="false" data-v="lru"><span class="lb"><span class="ar" lang="ar">الأقدم</span><span class="en">LRU</span></span></button>
-        <button type="button" role="radio" aria-checked="false" data-v="lfu"><span class="lb"><span class="ar" lang="ar">الأقل</span><span class="en">LFU</span></span></button>
+        <button type="button" role="radio" aria-checked="true" data-v="both"><span class="lb"><span class="ar" lang="ar">الكل</span><span class="en">all</span></span></button>
       </div>
       <ul id="replies" class="replies" aria-live="polite"></ul>
       <p id="msg" class="msg" role="status"></p>
@@ -315,8 +343,9 @@ var Engine = (function () {
   /* createCache(policy 'lru'|'lfu', capacity). Mirrors Cache in lru_lfu.c;
    * the Map plays the role of the hash table (the page shows djb2 separately). */
   function createCache(policy, capacity) {
-    if (policy !== "lru" && policy !== "lfu") throw new Error("unknown policy " + policy);
+    if (["lru", "lfu", "lrfu", "2q", "arc"].indexOf(policy) < 0) throw new Error("unknown policy " + policy);
     if (!(capacity >= 1)) throw new Error("capacity must be >= 1");
+    if (policy !== "lru" && policy !== "lfu") return createPolicyCache(policy, capacity);
 
     var c = {
       policy: policy, capacity: capacity, size: 0,
@@ -475,6 +504,152 @@ var Engine = (function () {
       c.size = c.hits = c.misses = c.evictions = 0;
     };
 
+    return c;
+  }
+
+  /* ------------------------------------------------------------ 1b. LRFU, 2Q, ARC
+   * Line-by-line ports of sections 4-6 of go/cache/cache.go. Each policy only
+   * decides WHO is evicted: hit(key), admit(key) -> victim|null, forget(key), dump().
+   * Lists are arrays, index 0 = newest, last = oldest. */
+
+  function dropFrom(list, key) { var i = list.indexOf(key); if (i >= 0) list.splice(i, 1); }
+
+  function lrfuPolicy(capacity) {
+    var LAMBDA = 0.1, clock = 0, items = new Map();
+    function scoreNow(it) { return it.score * Math.pow(0.5, LAMBDA * (clock - it.last)); }
+    function ranked() {
+      return Array.from(items.values()).sort(function (a, b) {
+        var x = scoreNow(a), y = scoreNow(b);
+        return x !== y ? x - y : a.last - b.last;
+      });
+    }
+    return {
+      hit: function (key) { clock++; var it = items.get(key); it.score = 1 + scoreNow(it); it.last = clock; },
+      admit: function (key) {
+        clock++;
+        var victim = null;
+        if (items.size >= capacity) { victim = ranked()[0].key; items.delete(victim); }
+        items.set(key, { key: key, score: 1, last: clock });
+        return victim;
+      },
+      forget: function (key) { items.delete(key); },
+      dump: function () { return ranked().map(function (it) { return { key: it.key, freq: Math.round(scoreNow(it) * 100) }; }); }
+    };
+  }
+
+  function twoQPolicy(capacity) {
+    var inShare = Math.max(1, Math.floor(capacity / 4)), ghostMax = Math.max(1, Math.floor(capacity / 2));
+    var inQ = [], main = [], ghost = [], at = new Map();      /* at: key -> inQ | main */
+    function victimQueue() { return (inQ.length > inShare || main.length === 0) ? inQ : main; }
+    function forget(key) { dropFrom(at.get(key), key); at.delete(key); }
+    return {
+      hit: function (key) { if (at.get(key) === main) { dropFrom(main, key); main.unshift(key); } },
+      admit: function (key) {
+        var wasGhost = ghost.indexOf(key) >= 0, victim = null;
+        if (wasGhost) dropFrom(ghost, key);
+        if (at.size >= capacity) {
+          var q = victimQueue();
+          victim = q[q.length - 1];
+          forget(victim);
+          if (q === inQ) { ghost.unshift(victim); if (ghost.length > ghostMax) ghost.pop(); }
+        }
+        var dest = wasGhost ? main : inQ;
+        dest.unshift(key); at.set(key, dest);
+        return victim;
+      },
+      forget: forget,
+      dump: function () {
+        var first = victimQueue(), second = first === main ? inQ : main, out = [];
+        [first, second].forEach(function (q) {
+          for (var i = q.length - 1; i >= 0; i--) out.push({ key: q[i], freq: q === main ? 2 : 1 });
+        });
+        return out;
+      }
+    };
+  }
+
+  function arcPolicy(capacity) {
+    var target = 0, t1 = [], t2 = [], b1 = [], b2 = [], where = new Map();
+    function remove(key) { var l = where.get(key); if (l) { dropFrom(l, key); where.delete(key); } }
+    function toFront(key, l) { remove(key); l.unshift(key); where.set(key, l); }
+    function dropOldest(l) { var k = l[l.length - 1]; remove(k); return k; }
+    function takeFromT1(inB2) {
+      if (t2.length === 0) return true;
+      return t1.length >= 1 && (t1.length > target || (inB2 && t1.length === target));
+    }
+    function makeRoom(inB2) {
+      if (t1.length + t2.length < capacity) return null;
+      var v;
+      if (takeFromT1(inB2)) { v = dropOldest(t1); toFront(v, b1); } else { v = dropOldest(t2); toFront(v, b2); }
+      return v;
+    }
+    return {
+      hit: function (key) { toFront(key, t2); },
+      admit: function (key) {
+        var l = where.get(key), victim = null;
+        if (l === b1) {
+          target = Math.min(capacity, target + Math.max(Math.floor(b2.length / b1.length), 1));
+          victim = makeRoom(false); toFront(key, t2);
+        } else if (l === b2) {
+          target = Math.max(0, target - Math.max(Math.floor(b1.length / b2.length), 1));
+          victim = makeRoom(true); toFront(key, t2);
+        } else {
+          var total = t1.length + t2.length + b1.length + b2.length;
+          if (t1.length + b1.length === capacity) {
+            if (t1.length < capacity) { dropOldest(b1); victim = makeRoom(false); }
+            else victim = dropOldest(t1);
+          } else if (total >= capacity) {
+            if (total === 2 * capacity) dropOldest(b2);
+            victim = makeRoom(false);
+          }
+          toFront(key, t1);
+        }
+        return victim;
+      },
+      forget: remove,
+      dump: function () {
+        var first = takeFromT1(false) ? t1 : t2, second = first === t1 ? t2 : t1, out = [];
+        [first, second].forEach(function (q) {
+          for (var i = q.length - 1; i >= 0; i--) out.push({ key: q[i], freq: q === t2 ? 2 : 1 });
+        });
+        return out;
+      }
+    };
+  }
+
+  /* Same API as createCache(), for the three bonus policies. */
+  function createPolicyCache(policy, capacity) {
+    var make = { lrfu: lrfuPolicy, "2q": twoQPolicy, arc: arcPolicy }[policy];
+    var pol = make(capacity), values = new Map(), listeners = [];
+    var c = { policy: policy, capacity: capacity, size: 0, hits: 0, misses: 0, evictions: 0 };
+    function emit(type, key) { for (var i = 0; i < listeners.length; i++) listeners[i](type, key); }
+    c.victim = function () { var d = pol.dump(); return d.length ? d[0].key : null; };
+    c.get = function (key) {
+      if (!values.has(key)) { c.misses++; emit("miss", key); return { hit: false, value: null }; }
+      c.hits++; pol.hit(key); emit("hit", key);
+      return { hit: true, value: values.get(key) };
+    };
+    c.set = function (key, value) {
+      if (values.has(key)) { values.set(key, value); pol.hit(key); emit("update", key); return "update"; }
+      var victim = pol.admit(key);
+      if (victim !== null) { emit("evict", victim); values.delete(victim); c.evictions++; }
+      values.set(key, value); c.size = values.size;
+      emit("insert", key);
+      return "insert";
+    };
+    c.del = function (key) {
+      if (!values.has(key)) return false;
+      pol.forget(key); values.delete(key); c.size = values.size;
+      emit("delete", key);
+      return true;
+    };
+    c.dump = function () { return pol.dump(); };
+    c.stats = function () {
+      return { hits: c.hits, misses: c.misses, evictions: c.evictions, size: values.size, capacity: capacity,
+        policy: policy, saved_ms: c.hits * BACKEND_LATENCY_MS };
+    };
+    c.onEvent = function (fn) { listeners.push(fn); };
+    c.clear = function () { c.hits = c.misses = c.evictions = c.size = 0; values.clear(); pol = make(capacity); };
     return c;
   }
 
@@ -1552,9 +1727,9 @@ if (typeof module !== "undefined") module.exports = Engine;
   /* ------------------------------------------------------------------ EngineBackend */
   function EngineBackend(cb) {
     var cfg = { running: true, pattern: "zipf", keys: 60, rate: 10, capacity: 16 };
-    var d = {}, wl, seq = 0, sent = 0, last = { lru: null, lfu: null }, timer = null, acc = 0, lastT = 0;
+    var d = {}, wl, seq = 0, sent = 0, last = {}, timer = null, acc = 0, lastT = 0, ORDER = ["lru", "lfu", "lrfu", "2q", "arc"];
     function build() {
-      ["lru", "lfu"].forEach(function (p) {
+      ORDER.forEach(function (p) {
         var dm = Engine.createDaemon(p, cfg.capacity);
         dm.subscribe(function (line) {
           var m = line.split(" ");
@@ -1568,17 +1743,17 @@ if (typeof module !== "undefined") module.exports = Engine;
     }
     function side(p) {
       var s = d[p].cache.stats();
-      return { hits: s.hits, misses: s.misses, evictions: s.evictions, size: s.size, capacity: s.capacity, policy: p,
+      return { name: p, hits: s.hits, misses: s.misses, evictions: s.evictions, size: s.size, capacity: s.capacity, policy: p,
         saved_ms: s.hits * MISS_COST, dump: d[p].cache.dump(), last: last[p] };
     }
     function state() {
       return { impl: "demo", running: cfg.running, pattern: cfg.pattern, keys: cfg.keys, rate: cfg.rate, capacity: cfg.capacity,
-        seq: seq, sent: sent, lru: side("lru"), lfu: side("lfu") };
+        seq: seq, sent: sent, sides: ORDER.map(side) };
     }
     function push() { cb.onState(state()); }
     function one() {
       var line = "GET key" + wl.next();
-      d.lru.handle(line); d.lfu.handle(line); sent++;
+      ORDER.forEach(function (p) { d[p].handle(line); }); sent++;
     }
     function tick() {
       var now = performance.now();
@@ -1604,19 +1779,18 @@ if (typeof module !== "undefined") module.exports = Engine;
         if ("capacity" in p && !isInt(p.capacity, 1, 200)) return bad("capacity must be an integer 1..200");
         var rebuild = ("capacity" in p && p.capacity !== cfg.capacity), nw = ("pattern" in p && p.pattern !== cfg.pattern) || ("keys" in p && p.keys !== cfg.keys);
         Object.keys(p).forEach(function (k) { if (k in cfg) cfg[k] = p[k]; });
-        if (rebuild) { last = { lru: null, lfu: null }; sent = 0; build(); }
+        if (rebuild) { last = {}; sent = 0; build(); }
         else if (nw) wl = Engine.createWorkload(cfg.pattern, cfg.keys, 42, 20);
         sched(); push(); return Promise.resolve(state());
       },
-      step: function () { one(); push(); return Promise.resolve(state()); },
-      reset: function () { last = { lru: null, lfu: null }; sent = 0; acc = 0; build(); push(); return Promise.resolve(state()); },
+      step: function (n) { for (var i = 0; i < (n || 1); i++) one(); push(); return Promise.resolve(state()); },
+      reset: function () { last = {}; sent = 0; acc = 0; build(); push(); return Promise.resolve(state()); },
       cmd: function (line, target) {
         line = String(line || "").trim();
         if (!line) return bad("empty line");
-        if (["both", "lru", "lfu"].indexOf(target) < 0) return bad("bad target");
+        if (target !== "both" && target !== "all" && ORDER.indexOf(target) < 0) return bad("bad target");
         var out = {};
-        if (target !== "lfu") out.lru = d.lru.handle(line);
-        if (target !== "lru") out.lfu = d.lfu.handle(line);
+        ORDER.forEach(function (p) { if (target === "both" || target === "all" || target === p) out[p] = d[p].handle(line); });
         push(); return Promise.resolve(out);
       }
     };
@@ -1661,15 +1835,18 @@ if (typeof module !== "undefined") module.exports = Engine;
       name: "http",
       start: function () { started = true; cb.onStatus("Live bridge"); return refetch().then(open); },
       config: function (p) { return api("/api/config", "POST", p).then(function (s) { cb.onState(s); return s; }); },
-      step: function () { return api("/api/step", "POST", {}).then(function (s) { cb.onState(s); return s; }); },
+      step: function (n) { return api("/api/step", "POST", { n: n || 1 }).then(function (s) { cb.onState(s); return s; }); },
       reset: function () { return api("/api/reset", "POST", {}).then(function (s) { cb.onState(s); return s; }); },
       cmd: function (line, target) { return api("/api/cmd", "POST", { line: line, target: target }); }
     };
   }
 
   /* ------------------------------------------------------------------ UI */
-  var S = null, hist = [], evBuf = [], ticker = [], flashes = {}, replies = [], target = "both", backend = null, edits = {}, dirty = false;
-  var panelFlash = { lru: null, lfu: null };
+  var POLICIES = { lru: "الأقدم", lfu: "الأقل", lrfu: "مزيج", "2q": "طابورين", arc: "تكيّفي" };
+  var DESC = { lru: "evicts the key unused for longest", lfu: "evicts the key with fewest uses",
+    lrfu: "score = uses decayed by age (x100)", "2q": "in-queue probation, main queue for repeats", arc: "T1 recent / T2 frequent, adapts" };
+  var hidden = {}, names = [], S = null, hist = [], evBuf = [], ticker = [], flashes = {}, replies = [], target = "both", backend = null, edits = {}, dirty = false;
+  var panelFlash = {};
 
   function rate(side) { var t = side.hits + side.misses; return t ? side.hits / t : null; }
   function pct(r) { return r === null ? "--" : (r * 100).toFixed(1) + "%"; }
@@ -1682,12 +1859,20 @@ if (typeof module !== "undefined") module.exports = Engine;
   }
   function setMsg(t) { $("msg").textContent = t || ""; }
 
+  function total(s) { return s.sides.reduce(function (a, x) { return a + x.hits + x.misses; }, 0); }
+  function normalize(s) {
+    if (!s.sides) { s.sides = [s.lru, s.lfu]; s.sides[0].name = "lru"; s.sides[1].name = "lfu"; }
+    s.sides.forEach(function (x) { if (!x.name) x.name = x.policy; });
+    return s;
+  }
   function onState(s) {
-    var prevTotal = S ? S.lru.hits + S.lru.misses : 0;
-    var total = s.lru.hits + s.lru.misses;
-    if (total < prevTotal) { hist = []; }
-    if (!hist.length || total !== prevTotal || hist.length === 0) {
-      hist.push({ l: rate(s.lru), f: rate(s.lfu) });
+    normalize(s);
+    var prevTotal = S ? total(S) : 0, t = total(s);
+    if (t < prevTotal) { hist = []; }
+    if (!hist.length || t !== prevTotal) {
+      var pt = {};
+      s.sides.forEach(function (x) { pt[x.name] = rate(x); });
+      hist.push(pt);
       if (hist.length > 400) hist.shift();
     }
     S = s; schedule();
@@ -1705,13 +1890,48 @@ if (typeof module !== "undefined") module.exports = Engine;
     return (edits[name] && performance.now() - edits[name] < 1500) || document.activeElement === $(name);
   }
 
+  function pc(n) { return "--pc:var(--p-" + n + ")"; }
+  function buildSides(list) {
+    names = list.map(function (x) { return x.name; });
+    $("vs").innerHTML = names.map(function (n) {
+      return '<div id="sc-' + n + '" class="score" style="' + pc(n) + '" aria-live="polite"><div class="nm">' + n.toUpperCase() +
+        '</div><div id="n-' + n + '" class="num">--</div><div id="s-' + n + '" class="sub">0 / 0</div>' +
+        '<div class="crown lb"><span class="ar" lang="ar">الأحسن</span><span class="en">leader</span></div></div>';
+    }).join("");
+    $("legend").innerHTML = names.map(function (n, i) {
+      return '<span class="lg' + (i % 3 === 1 ? " d" : i % 3 === 2 ? " dd" : "") + '" style="' + pc(n) + '"><i></i>' + n.toUpperCase() + "</span>";
+    }).join("");
+    $("panels").innerHTML = names.map(function (n) {
+      return '<section class="card panel" id="p-' + n + '" style="' + pc(n) + '" aria-label="' + n.toUpperCase() + ' cache">' +
+        '<div class="ph"><b>' + n.toUpperCase() + '</b><span id="z-' + n + '">0/0</span></div>' +
+        '<div class="pdesc">' + esc(DESC[n] || "") + '</div><div id="c-' + n + '" class="chips"></div>' +
+        '<div class="vnote"><span class="lb"><span class="ar" lang="ar">الضحية الجاية</span><span class="en">next victim</span></span></div></section>';
+    }).join("");
+    var tg = $("pol-toggle");
+    tg.innerHTML = names.map(function (n) {
+      return '<button type="button" class="tg" data-p="' + n + '" style="' + pc(n) + '" aria-pressed="' + !hidden[n] + '">' + n.toUpperCase() + "</button>";
+    }).join("") + '<button type="button" data-p="*"><span class="lb"><span class="ar" lang="ar">الكل</span><span class="en">all</span></span></button>';
+    var t = $("target");
+    t.innerHTML = '<button type="button" role="radio" aria-checked="' + (target === "both") + '" data-v="both"><span class="lb"><span class="ar" lang="ar">الكل</span><span class="en">all</span></span></button>' +
+      names.map(function (n) {
+        return '<button type="button" role="radio" aria-checked="' + (target === n) + '" data-v="' + n + '"><span class="lb"><span class="ar" lang="ar">' + esc(POLICIES[n] || n) + '</span><span class="en">' + n.toUpperCase() + "</span></span></button>";
+      }).join("");
+  }
+  function badge(n, e) {
+    if (n === "lfu") return "<small>x" + e.freq + "</small>";
+    if (n === "lrfu") return "<small>" + (e.freq / 100).toFixed(2) + "</small>";
+    if (n === "2q") return "<small>" + (e.freq === 1 ? "in" : "main") + "</small>";
+    if (n === "arc") return "<small>" + (e.freq === 1 ? "T1" : "T2") + "</small>";
+    return "";
+  }
+
   function chips(sideName, side) {
     var now = performance.now(), html = "", n = side.dump.length;
     side.dump.forEach(function (e, i) {
       var f = flashes[sideName + ":" + e.key];
       var cls = "chip" + (i === 0 ? " victim" : "") + (f && now - f.t < 700 ? " f-" + f.type : "");
       html += '<span class="' + cls + '"' + (i === 0 ? ' title="next victim"' : "") + ">" + esc(e.key) +
-        (sideName === "lfu" ? "<small>x" + e.freq + "</small>" : "") + "</span>";
+        badge(sideName, e) + "</span>";
     });
     if (side.capacity <= 48) for (var j = n; j < side.capacity; j++) html += '<span class="chip empty">-</span>';
     $("c-" + sideName).innerHTML = html;
@@ -1721,28 +1941,51 @@ if (typeof module !== "undefined") module.exports = Engine;
     pn.querySelector(".vnote").style.display = n > 0 ? "" : "none";
   }
 
+  function applyHidden() {
+    names.forEach(function (n) {
+      var off = !!hidden[n];
+      ["sc-", "p-"].forEach(function (pre) { var el = $(pre + n); if (el) el.hidden = off; });
+      var b = document.querySelector('#pol-toggle [data-p="' + n + '"]');
+      if (b) b.setAttribute("aria-pressed", off ? "false" : "true");
+    });
+    var lg = $("legend").children;
+    for (var i = 0; i < lg.length; i++) lg[i].hidden = !!hidden[names[i]];
+  }
+  function board(sides) {
+    var rows = sides.filter(function (x) { return !hidden[x.name]; }).map(function (x) { return { n: x.name, r: rate(x), h: x.hits, t: x.hits + x.misses }; });
+    rows.sort(function (a, b) { return (b.r === null ? -1 : b.r) - (a.r === null ? -1 : a.r); });
+    $("board").innerHTML = rows.map(function (x, i) {
+      return '<li style="' + pc(x.n) + '"><span>' + (i + 1) + '</span><span class="nm">' + x.n.toUpperCase() + '</span><span class="bar-bg"><span class="bar-fg" style="display:block;width:' +
+        (x.r === null ? 0 : (x.r * 100).toFixed(1)) + '%"></span></span><span>' + pct(x.r) + "</span></li>";
+    }).join("");
+  }
+
   function render() {
     dirty = false;
     if (!S) return;
     var s = S;
     $("impl").textContent = s.impl === "go" ? "Go" : s.impl === "rust" ? "Rust" : s.impl === "c" ? "C" : "Demo";
-    var rl = rate(s.lru), rf = rate(s.lfu);
-    $("n-lru").textContent = pct(rl); $("n-lfu").textContent = pct(rf);
-    $("s-lru").textContent = s.lru.hits + " / " + (s.lru.hits + s.lru.misses);
-    $("s-lfu").textContent = s.lfu.hits + " / " + (s.lfu.hits + s.lfu.misses);
-    var diff = rl !== null && rf !== null ? rl - rf : 0;
-    $("sc-lru").classList.toggle("win", diff > 0.0005);
-    $("sc-lfu").classList.toggle("win", diff < -0.0005);
+    if (names.join() !== s.sides.map(function (x) { return x.name; }).join()) buildSides(s.sides);
+    var best = -1;
+    s.sides.forEach(function (x) { var r = rate(x); if (r !== null && r > best) best = r; });
+    var ties = s.sides.filter(function (x) { var r = rate(x); return r !== null && best - r <= 0.0005; }).length;
+    s.sides.forEach(function (x) {
+      var r = rate(x), n = x.name;
+      $("n-" + n).textContent = pct(r);
+      $("s-" + n).textContent = x.hits + " / " + (x.hits + x.misses);
+      $("sc-" + n).classList.toggle("win", r !== null && best - r <= 0.0005 && ties < s.sides.length);
+    });
     $("sent").textContent = s.sent + " req";
-    chips("lru", s.lru); chips("lfu", s.lfu);
+    s.sides.forEach(function (x) { chips(x.name, x); });
+    applyHidden(); board(s.sides);
 
-    ["lru", "lfu"].forEach(function (p) {
+    names.forEach(function (p) {
       var t = panelFlash[p];
       if (t) {
         var el = $("p-" + p);
-        el.className = "card panel " + p;
+        el.className = "card panel";
         void el.offsetWidth;
-        el.className = "card panel " + p + " pf pf-" + t;
+        el.className = "card panel pf pf-" + t;
         panelFlash[p] = null;
       }
     });
@@ -1750,14 +1993,14 @@ if (typeof module !== "undefined") module.exports = Engine;
     while (evBuf.length) ticker.unshift(evBuf.shift());
     if (ticker.length > 40) ticker.length = 40;
     $("ticker").innerHTML = ticker.slice(0, 9).map(function (e) {
-      return '<li><span class="t-' + e.side + '">' + e.side.toUpperCase() + '</span><span class="t-type t-' + esc(e.type) + '">' + esc(e.type) + "</span><span>" + esc(e.key) + "</span></li>";
+      return '<li><span class="t-side" style="' + pc(e.side) + '">' + esc(e.side.toUpperCase()) + '</span><span class="t-type t-' + esc(e.type) + '">' + esc(e.type) + "</span><span>" + esc(e.key) + "</span></li>";
     }).join("");
 
-    function sl(cls, p, x) {
-      return '<span class="' + cls + '">' + p + "</span> hits=" + x.hits + " misses=" + x.misses + " evictions=" + x.evictions +
-        " size=" + x.size + "/" + x.capacity + " policy=" + x.policy + " saved_ms=" + x.saved_ms;
+    function sl(x) {
+      return '<span class="sn" style="' + pc(x.name) + '">' + x.name.toUpperCase() + "</span> hits=" + x.hits + " misses=" + x.misses + " evictions=" + x.evictions +
+        " size=" + x.size + "/" + x.capacity + " saved_ms=" + x.saved_ms;
     }
-    $("stats").innerHTML = sl("s1", "LRU", s.lru) + "\n" + sl("s2", "LFU", s.lfu);
+    $("stats").innerHTML = s.sides.filter(function (x) { return !hidden[x.name]; }).map(sl).join("\n");
 
     $("mode").textContent = backend.name === "engine" ? "Demo (in-browser engine)" : "Live: " + s.impl + " daemons";
     var run = $("run");
@@ -1802,28 +2045,27 @@ if (typeof module !== "undefined") module.exports = Engine;
       c.fillStyle = col("--muted"); c.fillText(Math.round(g * 100) + "%", L - 5, y);
     });
     function line(key, color, dash) {
-      var pts = hist.filter(function (p) { return p[key] !== null; });
-      if (pts.length < 1) return;
+      if (!hist.some(function (p) { return p[key] !== null && p[key] !== undefined; })) return;
       c.strokeStyle = color; c.lineWidth = 2.5; c.setLineDash(dash); c.beginPath();
       var n = hist.length, started = false;
       hist.forEach(function (p, i) {
-        if (p[key] === null) return;
+        if (p[key] === null || p[key] === undefined) return;
         var x = L + (n > 1 ? pw * i / (n - 1) : pw), y = T + ph * (1 - p[key]);
         if (!started) { c.moveTo(x, y); started = true; } else c.lineTo(x, y);
       });
       c.stroke(); c.setLineDash([]);
     }
-    line("l", col("--lru"), []);
-    line("f", col("--lfu"), [7, 4]);
+    var dashes = [[], [7, 4], [2, 4]];
+    names.forEach(function (n, i) { if (!hidden[n]) line(n, col("--p-" + n), dashes[i % 3]); });
   }
 
   /* replies */
   function showReplies(r) {
-    ["lru", "lfu"].forEach(function (p) {
+    names.forEach(function (p) {
       if (r[p] === undefined) return;
       replies.unshift({ side: p, text: r[p] });
     });
-    if (replies.length > 6) replies.length = 6;
+    if (replies.length > 10) replies.length = 10;
     $("replies").innerHTML = replies.map(function (x) {
       var k = String(x.text).split(" ")[0].toLowerCase().replace(/[^a-z]/g, "");
       return '<li><span class="who">' + x.side.toUpperCase() + '</span> <span class="r-' + k + '">' + esc(x.text) + "</span></li>";
@@ -1843,7 +2085,40 @@ if (typeof module !== "undefined") module.exports = Engine;
       S.running = want; schedule();
       guard(backend.config({ running: want }));
     });
-    $("step").addEventListener("click", function () { guard(backend.step()); });
+    $("step").addEventListener("click", function () { guard(backend.step(1)); });
+    $("pol-toggle").addEventListener("click", function (e) {
+      var b = e.target.closest("button"); if (!b) return;
+      var p = b.getAttribute("data-p");
+      if (p === "*") hidden = {}; else hidden[p] = !hidden[p];
+      if (names.every(function (n) { return hidden[n]; })) hidden = {};     /* never hide everything */
+      try { localStorage.setItem("lab-hidden", JSON.stringify(hidden)); } catch (x) {}
+      schedule();
+    });
+    try { hidden = JSON.parse(localStorage.getItem("lab-hidden") || "{}") || {}; } catch (x) { hidden = {}; }
+    $("burst").addEventListener("click", function (e) {
+      var b = e.target.closest("button"); if (!b) return;
+      guard(backend.step(+b.getAttribute("data-n")));
+    });
+    $("scenarios").addEventListener("click", function (e) {
+      var b = e.target.closest("button"); if (!b) return;
+      var pat = b.getAttribute("data-pattern");
+      hist = []; ticker = []; evBuf = []; flashes = {};
+      guard(backend.config({ running: false }).then(function () { return backend.reset(); })
+        .then(function () { return backend.config({ pattern: pat }); })
+        .then(function () { return backend.reset(); })
+        .then(function () { return backend.step(1000); }));
+    });
+    $("seqform").addEventListener("submit", function (e) {
+      e.preventDefault();
+      var keys = $("seq").value.trim().split(/[\s,]+/).filter(Boolean).slice(0, 300);
+      if (!keys.length) { $("seqmsg").textContent = "type some keys, like: a b c a b d"; return; }
+      var i = 0, hits = 0;
+      $("seqmsg").textContent = "sending " + keys.length + " GETs to " + target + "...";
+      guard(backend.config({ running: false }).catch(function () {}).then(function next() {
+        if (i >= keys.length) { $("seqmsg").textContent = "sent " + keys.length + " GETs to " + target + ". Watch the panels and leaderboard."; return; }
+        return backend.cmd("GET " + keys[i++], target).then(function (r) { showReplies(r); return next(); });
+      }));
+    });
     $("reset").addEventListener("click", function () {
       hist = []; ticker = []; evBuf = []; replies = []; $("replies").innerHTML = ""; flashes = {};
       guard(backend.reset());
